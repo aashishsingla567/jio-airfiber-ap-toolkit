@@ -27,6 +27,10 @@ CENTRUM_DHCP_LEASE="${CENTRUM_DHCP_LEASE:-24}"
 CENTRUM_DNS_MODE="${CENTRUM_DNS_MODE:-3}"          # 1=Proxy, 2=ISP, 3=Custom (Primary/Secondary)
 CENTRUM_DNS_PRIMARY="${CENTRUM_DNS_PRIMARY:-1.1.1.1}"
 CENTRUM_DNS_SECONDARY="${CENTRUM_DNS_SECONDARY:-1.0.0.1}"
+CENTRUM_DNS6_MODE="${CENTRUM_DNS6_MODE:-3}"        # 1=Proxy, 2=ISP, 3=Custom (IPv6 Primary/Secondary)
+CENTRUM_DNS6_PRIMARY="${CENTRUM_DNS6_PRIMARY:-2606:4700:4700::1111}"
+CENTRUM_DNS6_SECONDARY="${CENTRUM_DNS6_SECONDARY:-2606:4700:4700::1001}"
+CENTRUM_IPV6_DOMAIN="${CENTRUM_IPV6_DOMAIN:-home.arpa}"
 
 CENTRUM_COUNTRY="${CENTRUM_COUNTRY:-IN}"
 CENTRUM_REGION="${CENTRUM_REGION:-2}"
@@ -50,12 +54,13 @@ Quick start:
   ./jio-centrum.sh verify
 
 Commands:
-  status          Read-only inventory (firmware, WAN/LAN errors, IP mode, DHCP, DNS, Wi-Fi, firewall)
-  set-lan-dhcp    Set DHCP pool (.30-.240), lease (24h), and DHCP DNS (default 1.1.1.1 / 1.0.0.1)
+  status          Read-only inventory (firmware, WAN/LAN errors, IP mode, DHCP, IPv4+IPv6 DNS, Wi-Fi, firewall, DoS, Bridge)
+  set-lan-dhcp    Set DHCP pool (.30-.240), lease (24h), and IPv4 DHCP DNS (default 1.1.1.1 / 1.0.0.1)
+  set-lan-ipv6    Set IPv6 LAN DNS (default 2606:4700:4700::1111 / ::1001) and clean DomainName (home.arpa)
   set-wifi        Lock 5 GHz (default Ch 36 / 80MHz) and 2.4 GHz (default Ch 1 / 20MHz)
-  block-quic      Idempotently add QUIC_UDP443 (UDP:443) service + Block Always firewall rule
-  set-ipv4-only   Switch IP Mode to IPv4-only (IPv6Enable=0; requires router reboot to stop radvd)
-  optimize-all    Run set-lan-dhcp, set-wifi, and block-quic (IPv4 + IPv6) in safe order
+  block-quic      Idempotently add QUIC_UDP443 (UDP:443) service + Block Always firewall rule (IPv4 + IPv6)
+  set-ipv4-only   Switch IP Mode to IPv4-only (IPv6Enable=0; note: triggers reboot and locks IPv6 UI pages)
+  optimize-all    Run set-lan-dhcp, set-lan-ipv6, set-wifi, and block-quic (IPv4 + IPv6) in safe order
   verify          Host-side check (gateway ping/jitter, IPv4/IPv6 QUIC probes, IPv6 RA/prefix)
 
 Environment:
@@ -67,8 +72,12 @@ Environment:
   CENTRUM_DHCP_STOP     DHCP end IP (default 192.168.1.240 — reserves .241-.254 for dumb APs like .250)
   CENTRUM_DHCP_LEASE    DHCP lease hours (default 24)
   CENTRUM_DNS_MODE      1=DNS Proxy, 2=ISP DNS, 3=Custom DNS (default 3)
-  CENTRUM_DNS_PRIMARY   Primary DNS when mode=3 (default 1.1.1.1)
-  CENTRUM_DNS_SECONDARY Secondary DNS when mode=3 (default 1.0.0.1)
+  CENTRUM_DNS_PRIMARY   Primary IPv4 DNS when mode=3 (default 1.1.1.1)
+  CENTRUM_DNS_SECONDARY Secondary IPv4 DNS when mode=3 (default 1.0.0.1)
+  CENTRUM_DNS6_MODE     IPv6 LAN DNS: 1=Proxy, 2=ISP, 3=Custom (default 3)
+  CENTRUM_DNS6_PRIMARY  Primary IPv6 DNS when mode=3 (default 2606:4700:4700::1111)
+  CENTRUM_DNS6_SECONDARY Secondary IPv6 DNS when mode=3 (default 2606:4700:4700::1001)
+  CENTRUM_IPV6_DOMAIN   DHCPv6 LAN search domain (default home.arpa; replaces factory www.google.com)
   CENTRUM_5G_CHANNEL    5 GHz channel (default 36; pairs with AP on 149)
   CENTRUM_5G_WIDTH      5 GHz width (default 80)
   CENTRUM_24G_CHANNEL   2.4 GHz channel (default 1; pairs with AP on 6)
@@ -92,6 +101,10 @@ run_py() {
   CENTRUM_DNS_MODE="$CENTRUM_DNS_MODE" \
   CENTRUM_DNS_PRIMARY="$CENTRUM_DNS_PRIMARY" \
   CENTRUM_DNS_SECONDARY="$CENTRUM_DNS_SECONDARY" \
+  CENTRUM_DNS6_MODE="$CENTRUM_DNS6_MODE" \
+  CENTRUM_DNS6_PRIMARY="$CENTRUM_DNS6_PRIMARY" \
+  CENTRUM_DNS6_SECONDARY="$CENTRUM_DNS6_SECONDARY" \
+  CENTRUM_IPV6_DOMAIN="$CENTRUM_IPV6_DOMAIN" \
   CENTRUM_COUNTRY="$CENTRUM_COUNTRY" \
   CENTRUM_REGION="$CENTRUM_REGION" \
   CENTRUM_5G_CHANNEL="$CENTRUM_5G_CHANNEL" \
@@ -273,7 +286,12 @@ def cmd_status(c):
     dm = sel_of(lan, "DNSServers")
     print(f"  LAN IPv4: {val_of(lan, 'StaticIp')} / {val_of(lan, 'NetMask')}")
     print(f"  DHCP Pool: {val_of(lan, 'dhcpStartIP')} - {val_of(lan, 'dhcpStopIP')} (lease {val_of(lan, 'dhcpLeaseTime')}h)")
-    print(f"  DHCP DNS: mode={dns_mode_map.get(dm, dm)} primary={val_of(lan, 'PrimaryDns')} secondary={val_of(lan, 'SecondaryDns')}")
+    print(f"  DHCP DNS (IPv4): mode={dns_mode_map.get(dm, dm)} primary={val_of(lan, 'PrimaryDns')} secondary={val_of(lan, 'SecondaryDns')}")
+
+    if ipv6_on:
+        lan6 = c.get("lanIPv6Config.html")
+        dm6 = sel_of(lan6, "DNSServers")
+        print(f"  DHCP DNS (IPv6): mode={dns_mode_map.get(dm6, dm6)} primary={val_of(lan6, 'PrimaryDns')} secondary={val_of(lan6, 'SecondaryDns')} domain={val_of(lan6, 'DomainName')}")
 
     r5 = c.get("radioBasicConfig5GHz.html")
     r24 = c.get("radioBasicConfig24GHz.html")
@@ -290,6 +308,26 @@ def cmd_status(c):
     print(f"  IPv4 Firewall Rules ({len(rows)}):")
     for row in rows:
         print(f"    - {row}")
+
+    if ipv6_on:
+        fw6 = c.get("firewallRulesIPv6.html")
+        rows6 = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r)).strip()
+            for r in re.findall(r'<tr[^>]*class="gradeA"[^>]*>.*?</tr>', fw6, re.S)
+        ]
+        print(f"  IPv6 Firewall Rules ({len(rows6)}):")
+        for row in rows6:
+            print(f"    - {row}")
+
+    dos = c.get("dosDDoSPrevention.html")
+    print(
+        f"  DoS/DDoS: SYN={val_of(dos, 'TcpSynFloodEnable')}({val_of(dos, 'TcpSynFlood')}) "
+        f"UDP={val_of(dos, 'UdpFloodEnable')}({val_of(dos, 'UdpFlood')}) "
+        f"ICMP={val_of(dos, 'IcmpEchoFloodEnable')}({val_of(dos, 'IcmpEchoFlood')})"
+    )
+
+    br = c.get("bridgeMode.html")
+    print(f"  Bridge Mode: enabled={val_of(br, 'bridgeModeStatus')} port=LAN{sel_of(br, 'portNumber')}")
 
     st = c.get("deviceStatistics.html")
     st_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", st, flags=re.S | re.I)))
@@ -325,6 +363,42 @@ def cmd_set_lan_dhcp(c):
         ("DNSServers", dns_mode),
         ("dhcpLeaseTime", lease),
         ("button.config.lanIPv4Config.lanIPv4Config.-1", "Save"),
+    ]
+    if dns_mode == "3":
+        payload.insert(8, ("PrimaryDns", pri_dns))
+        payload.insert(9, ("SecondaryDns", sec_dns))
+    res = c.post(payload)
+    print("  Result:", c.msgs(res))
+
+
+def cmd_set_lan_ipv6(c):
+    dns_mode = E["CENTRUM_DNS6_MODE"]
+    pri_dns = E["CENTRUM_DNS6_PRIMARY"]
+    sec_dns = E["CENTRUM_DNS6_SECONDARY"]
+    domain = E["CENTRUM_IPV6_DOMAIN"]
+
+    h = c.get("lanIPv6Config.html")
+    if "Please Set IP Mode to IPv4/IPv6" in h:
+        print("  SKIP set-lan-ipv6: router is in IPv4-only mode (IPv6Enable=0 locks lanIPv6Config.html).")
+        return
+
+    print(f"PLAN set-lan-ipv6: dnsMode={dns_mode} ({pri_dns}, {sec_dns}), domain={domain}")
+    confirm("Apply LAN IPv6 DNS & search domain settings?")
+
+    static_ip = val_of(h, "StaticIp")
+    prefix_len = val_of(h, "PrefixLength") or "64"
+    # Stateless mode (dhcpMode=1, dhcpv6Mode=1): omit disabled relayGw & dhcpLeaseTime.
+    payload = [
+        ("thispage", "lanIPv6Config.html"),
+        ("token", c.token(h)),
+        ("StaticIp", static_ip),
+        ("PrefixLength", prefix_len),
+        ("dhcpv6Mode", "1"),
+        ("dhcpMode", "1"),
+        ("DomainName", domain),
+        ("DNSServers", dns_mode),
+        ("prefixDelegation", "1"),
+        ("button.ipv6Config.lanIPv6Config.lanIPv6Config", "Save"),
     ]
     if dns_mode == "3":
         payload.insert(8, ("PrimaryDns", pri_dns))
@@ -515,6 +589,8 @@ try:
         cmd_status(c)
     elif ACTION == "set-lan-dhcp":
         cmd_set_lan_dhcp(c)
+    elif ACTION == "set-lan-ipv6":
+        cmd_set_lan_ipv6(c)
     elif ACTION == "set-wifi":
         cmd_set_wifi(c)
     elif ACTION == "block-quic":
@@ -522,12 +598,13 @@ try:
     elif ACTION == "set-ipv4-only":
         cmd_set_ipv4_only(c)
     elif ACTION == "optimize-all":
-        print("Running main-router optimization (DHCP/DNS -> Wi-Fi -> IPv4+IPv6 QUIC block)...")
-        print("NOTE: Skipping set-ipv4-only by default; on JCOW404 GPON builds TR-069 still brings up IPv6 and IPv4-only locks out firewallRulesIPv6.html.")
-        confirm("Apply DHCP/DNS, Wi-Fi, and QUIC block optimizations on main router?")
+        print("Running main-router optimization (IPv4 DHCP/DNS -> IPv6 DNS/domain -> Wi-Fi -> IPv4+IPv6 QUIC block)...")
+        print("NOTE: Skipping set-ipv4-only by default; on JCOW404 GPON builds TR-069 still brings up IPv6 and IPv4-only locks out IPv6 config/firewall pages.")
+        confirm("Apply IPv4+IPv6 DHCP/DNS, Wi-Fi, and QUIC block optimizations on main router?")
         E["CENTRUM_YES"] = "1"
         YES = True
         cmd_set_lan_dhcp(c)
+        cmd_set_lan_ipv6(c)
         cmd_set_wifi(c)
         cmd_block_quic(c)
         print("\n== Post-Apply Readback ==")
@@ -544,7 +621,7 @@ need python3
 
 cmd="${1:-}"
 case "$cmd" in
-  status|set-lan-dhcp|set-wifi|block-quic|set-ipv4-only|optimize-all|verify)
+  status|set-lan-dhcp|set-lan-ipv6|set-wifi|block-quic|set-ipv4-only|optimize-all|verify)
     run_py "$cmd"
     ;;
   ""|-h|--help|help)
