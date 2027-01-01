@@ -2,14 +2,11 @@
 # Jio Centrum Home Gateway (TeamF1 /platform.cgi) companion helper.
 #
 # Tested on: JCOW404 firmware SRCMTF1_JCOW404_R3.19.3.
-# Pairs with jio-wcgi.sh (dumb JIDU6111 AP) to apply network-wide fixes
-# for all LAN clients: DHCP pool protection, non-overlapping non-DFS Wi-Fi,
-# Cloudflare DNS via DHCP, network-wide QUIC (UDP:443) drop, and IPv4-only mode.
+# Use verify to compare host observations with the router's saved settings.
 #
 # Usage:
 #   export CENTRUM_HOST=192.168.1.1 CENTRUM_USER=admin CENTRUM_PASS='...'
 #   ./jio-centrum.sh status
-#   ./jio-centrum.sh optimize-all
 #   ./jio-centrum.sh verify
 
 set -euo pipefail
@@ -52,10 +49,10 @@ Quick start:
 Commands:
   status          Read-only inventory (firmware, WAN/LAN errors, IP mode, DHCP, DNS, Wi-Fi, firewall)
   set-lan-dhcp    Set DHCP pool (.30-.240), lease (24h), and DHCP DNS (default 1.1.1.1 / 1.0.0.1)
-  set-wifi        Lock 5 GHz (default Ch 36 / 80MHz) and 2.4 GHz (default Ch 1 / 20MHz)
+  set-wifi        Request 5 GHz (default Ch 36 / 80MHz) and 2.4 GHz (default Ch 1 / 20MHz)
   block-quic      Idempotently add QUIC_UDP443 (UDP:443) service + Block Always firewall rule
   set-ipv4-only   Switch IP Mode to IPv4-only (IPv6Enable=0; may leave IPv6 advertisements active)
-  optimize-all    Run set-lan-dhcp, set-wifi, and block-quic (IPv4 + IPv6) in safe order
+  optimize-all    Run set-lan-dhcp, set-wifi, and block-quic (IPv4 + IPv6) in sequence
   verify          Host-side check (gateway ping/jitter, IPv4/IPv6 QUIC probes, IPv6 RA/prefix)
 
 Environment:
@@ -80,6 +77,9 @@ EOF
 
 run_py() {
   local action="$1"
+  if [[ "$action" == verify ]]; then
+    python3 "$(dirname "$0")/host_check.py"
+  fi
   CENTRUM_ACTION="$action" \
   CENTRUM_HOST="$CENTRUM_HOST" \
   CENTRUM_USER="$CENTRUM_USER" \
@@ -101,7 +101,7 @@ run_py() {
   CENTRUM_24G_WIDTH="$CENTRUM_24G_WIDTH" \
   CENTRUM_24G_POWER="$CENTRUM_24G_POWER" \
   python3 - 3<&0 <<'PY'
-import os, platform, re, socket, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
 from urllib.parse import urlencode
 
 E = os.environ
@@ -128,29 +128,6 @@ def confirm(prompt):
         die("aborted (non-interactive stdin; pass CENTRUM_YES=1 to confirm)")
     if ans.strip() != "YES":
         die("aborted")
-
-
-def probe_quic(target_ip="1.1.1.1", family=socket.AF_INET):
-    pkt = bytearray(1200)
-    pkt[0] = 0xC0
-    pkt[1:5] = b"\x0a\x0a\x0a\x0a"
-    pkt[5] = 8
-    pkt[6:14] = b"\x01" * 8
-    pkt[14] = 8
-    pkt[15:23] = b"\x11" * 8
-    s = socket.socket(family, socket.SOCK_DGRAM)
-    s.settimeout(1.2)
-    addr = (target_ip, 443) if family == socket.AF_INET else (target_ip, 443, 0, 0)
-    try:
-        s.sendto(pkt, addr)
-        s.recvfrom(2048)
-        return "OPEN"
-    except socket.timeout:
-        return "BLOCKED"
-    except Exception as e:
-        return f"ERR({e})"
-    finally:
-        s.close()
 
 
 class CentrumClient:
@@ -288,10 +265,15 @@ def cmd_status(c):
 
     lan = c.get("lanIPv4Config.html")
     dns_mode_map = {"1": "DNS Proxy", "2": "ISP DNS", "3": "Custom DNS"}
-    dm = sel_of(lan, "DNSServers")
     print(f"  LAN IPv4: {val_of(lan, 'StaticIp')} / {val_of(lan, 'NetMask')}")
     print(f"  DHCP Pool: {val_of(lan, 'dhcpStartIP')} - {val_of(lan, 'dhcpStopIP')} (lease {val_of(lan, 'dhcpLeaseTime')}h)")
-    print(f"  DHCP DNS: mode={dns_mode_map.get(dm, dm)} primary={val_of(lan, 'PrimaryDns')} secondary={val_of(lan, 'SecondaryDns')}")
+    pages = {"IPv4": lan}
+    if ipv6_on:
+        pages["IPv6"] = c.get("lanIPv6Config.html")
+    for version, page in pages.items():
+        mode = sel_of(page, "DNSServers")
+        servers = f"{val_of(page, 'PrimaryDns')}, {val_of(page, 'SecondaryDns')}" if mode == "3" else ""
+        print(f"  Saved {version} DNS: {dns_mode_map.get(mode, mode)} {servers}")
 
     r5 = c.get("radioBasicConfig5GHz.html")
     r24 = c.get("radioBasicConfig24GHz.html")
@@ -300,14 +282,16 @@ def cmd_status(c):
     print(f"  5 GHz Radio: configured={d5.get('hdWlanChannel','?')} active={d5.get('hdWlanAutoChannel','?')} width={d5.get('hdWlanChannelWidth','?')}MHz")
     print(f"  2.4 GHz Radio: configured={d24.get('hdWlanChannel','?')} active={d24.get('hdWlanAutoChannel','?')} width={d24.get('hdWlanChannelWidth','?')}MHz")
 
-    fw = c.get("firewallRules.html")
-    rows = [
-        re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r)).strip()
-        for r in re.findall(r'<tr[^>]*class="gradeA"[^>]*>.*?</tr>', fw, re.S)
-    ]
-    print(f"  IPv4 Firewall Rules ({len(rows)}):")
-    for row in rows:
-        print(f"    - {row}")
+    firewalls = {"IPv4": "firewallRules.html"}
+    if ipv6_on:
+        firewalls["IPv6"] = "firewallRulesIPv6.html"
+    for version, page in firewalls.items():
+        print(f"  {version} firewall configuration:")
+        rows = list(table_rows(c.get(page), rules_only=True))
+        if not rows:
+            print("    No rule rows observed.")
+        for row in rows:
+            print(f"    - {row}")
 
     st = c.get("deviceStatistics.html")
     st_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", st, flags=re.S | re.I)))
@@ -400,11 +384,11 @@ def cmd_set_wifi(c):
     check_radio(r24, ch24, w24)
 
 
-def table_rows(html):
-    return [
-        re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", row)).strip()
-        for row in re.findall(r"<tr\b[^>]*>.*?</tr>", html, re.S | re.I)
-    ]
+def table_rows(html, rules_only=False):
+    for attrs, row in re.findall(r"<tr\b([^>]*)>(.*?)</tr>", html, re.S | re.I):
+        if rules_only and 'class="gradeA"' not in attrs:
+            continue
+        yield re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", row)).strip()
 
 
 def ensure_quic(c, page, add, save, fields, expected):
@@ -467,7 +451,7 @@ def cmd_set_ipv4_only(c):
 
 
 def cmd_verify():
-    print("== Host-Side Network Verification ==")
+    print("== Ping checks ==")
     ping_cmd = ["ping", "-c", "5", "-i", "0.2", HOST]
     p1 = subprocess.run(ping_cmd, capture_output=True, text=True)
     for l in p1.stdout.splitlines()[-2:]:
@@ -475,23 +459,6 @@ def cmd_verify():
     p2 = subprocess.run(["ping", "-c", "5", "-i", "0.2", "1.1.1.1"], capture_output=True, text=True)
     for l in p2.stdout.splitlines()[-2:]:
         print(f"  Internet (1.1.1.1): {l}")
-    print(f"  Outbound QUIC IPv4 (UDP:443): {probe_quic('1.1.1.1', socket.AF_INET)}")
-    print(f"  Outbound QUIC IPv6 (UDP:443): {probe_quic('2606:4700:4700::1111', socket.AF_INET6)}")
-
-    if platform.system() == "Darwin":
-        ndp_r = subprocess.run(["ndp", "-rn"], capture_output=True, text=True)
-        en_r = [l.strip() for l in ndp_r.stdout.splitlines() if "if=en" in l]
-        print(f"  IPv6 default routers on en* ({len(en_r)}):")
-        for l in en_r:
-            print(f"    {l}")
-        ndp_p = subprocess.run(["ndp", "-pn"], capture_output=True, text=True)
-        pfx = [l.strip() for l in ndp_p.stdout.splitlines() if re.match(r"^[23][0-9a-f]{3}:", l.strip(), re.I)]
-        if pfx:
-            print(f"  Global IPv6 prefixes on LAN: {', '.join(pfx)}")
-            print("    NOTE: Reboot main router if IPv4-only was already saved so radvd stops advertising this prefix.")
-        else:
-            print("  Global IPv6 prefixes on LAN: none (clean IPv4-only LAN)")
-
     if PASS:
         print()
         c = CentrumClient()

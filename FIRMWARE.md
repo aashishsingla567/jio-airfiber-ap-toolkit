@@ -57,7 +57,7 @@ Working pattern:
 
 1. `dhcpMode=1` (disable DHCP on the Jio)
 2. Static LAN IP in an unused high range (e.g. `192.168.1.250`, outside `.2`–`.200` DHCP/NVR/camera pools)
-3. Set 5 GHz Wi-Fi to an explicit non-DFS channel (`149` or `36` at `80MHz`) so `Auto` doesn't pick DFS Ch 100 or overlap the main router
+3. Check the active channel and `autoChannelStatus` on each band. The AP can report `channel="149"` alongside `currentChannel="Auto - 149"`.
 4. Uplink on a **LAN** port; leave **WAN** empty
 5. Clients DHCP from the main router; Wi‑Fi is already L2-bridged to LAN in normal gateway firmware
 
@@ -90,5 +90,5 @@ Observations from probing a live **Jio Centrum Home Gateway (`JCOW404`)** on **S
 3. **Unlisted/gated pages invalidate the session cookie:** Requesting pages hidden by feature flags (e.g. `bandwidthProfiles.html`, `qosConfig.html`, `wmmConfig.html`) returns `401 Unauthorized` and immediately drops the active session. Stick to verified pages only.
 4. **Firewall iptables reload delay:** Adding a `DROP` rule on `firewallRules.html` (such as `QUIC_UDP443` on `UDP:443`) returns `Operation succeeded` immediately, but iptables enforcement takes ~10–15 seconds to kick in.
 5. **`ipMode.html` (`IPv6Enable=0`) GPON/TR-069 quirk:** On `JCOW404` GPON builds, `IPv6Enable=0` persists in config and hides IPv6 from `dashboard.html`, **but Jio's GPON/TR-069 stack still re-advertises the ISP `/64` IPv6 prefix after reboot** — and setting `IPv6Enable=0` locks out `firewallRulesIPv6.html` (`Please Set IP Mode to IPv4/IPv6`). Keep `JCOW404` in dual-stack (`IPv6Enable=1`) if you want to manage `firewallRulesIPv6.html` rules (such as `Direction=Outbound` `QUIC_UDP443` `DROP`).
-6. **Plume cloud radio auto-channel (`tf1_hidden_plumeRadio=1`):** Verified live — Jio's Plume cloud daemon resets `JCOW404` back to `configured=0` (`Auto`) after reboot (typically picking 5 GHz `157/80` + 2.4 GHz `Ch 6`). Because the dumb `JIDU6111` AP has no WAN, Plume cannot touch it: inspect `JCOW404`'s active channels via `./jio-centrum.sh status`, then lock `JIDU6111` to the **opposite** non-DFS block (`Ch 36 / 80MHz` + `Ch 1 / 20MHz`).
+6. **Automatic channel changes.** Plume can reset the main router to Auto after a reboot. The AP can also stay on Auto after a successful write. Check both devices with `status` and `radio-status`.
 7. **No SQM / WireGuard on stock build:** `qosConfig.html`, `wmmConfig.html`, and `bandwidthProfiles.html` are gated/unavailable on `SRCMTF1_JCOW404_R3.19.3`; use a downstream OpenWrt/GL.iNet router for CAKE SQM or WireGuard policy routing.

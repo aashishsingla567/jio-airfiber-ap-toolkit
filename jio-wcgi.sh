@@ -866,67 +866,7 @@ disable_mld() {
 verify() {
   local report="$OUT/VERIFY.txt"
   : > "$report"
-  ensure_url
-
-  python3 - "$JIO_HOST" "$URL" <<'PY' | tee -a "$report" >&2
-import json, platform, re, socket, subprocess, sys
-
-host, url = sys.argv[1], sys.argv[2]
-print("== Host / Network Checks ==")
-if platform.system() == "Darwin":
-    r4 = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True)
-    gw4 = ""
-    for line in r4.stdout.splitlines():
-        if "gateway:" in line:
-            gw4 = line.split("gateway:", 1)[1].strip()
-    print(f"IPv4 default gateway: {gw4 or 'unknown'}")
-    if gw4 and gw4 == host:
-        print("  WARNING: Default gateway points to Jio AP instead of main router!")
-
-    r6 = subprocess.run(["route", "-n", "get", "-inet6", "default"], capture_output=True, text=True)
-    gw6 = ""
-    for line in r6.stdout.splitlines():
-        if "gateway:" in line:
-            gw6 = line.split("gateway:", 1)[1].strip()
-    print(f"IPv6 default gateway: {gw6 or 'none'}")
-
-    ndp = subprocess.run(["ndp", "-rn"], capture_output=True, text=True)
-    en_routers = [l.strip() for l in ndp.stdout.splitlines() if "if=en" in l]
-    print(f"IPv6 RA default routers ({len(en_routers)}):")
-    for l in en_routers:
-        print(f"  {l}")
-
-    ndp_p = subprocess.run(["ndp", "-pn"], capture_output=True, text=True)
-    global_pfx = [l.strip() for l in ndp_p.stdout.splitlines() if re.match(r"^[23][0-9a-f]{3}:", l.strip(), re.I)]
-    if global_pfx:
-        print(f"Global IPv6 prefixes on LAN ({len(global_pfx)}): {', '.join(global_pfx)}")
-        if len(en_routers) > 1:
-            print("  WARNING: Global IPv6 prefix active alongside multiple pref=high RAs (dumb JIDU6111 AP cannot stop RAs).")
-            print("           Disable IPv6 on main router (./jio-centrum.sh set-ipv4-only + reboot) so LAN clients use IPv4 cleanly.")
-    else:
-        print("Global IPv6 prefixes on LAN: none (clean IPv4-only LAN; any link-local AP RA is inert)")
-
-# Probe outbound QUIC UDP:443 (1200B RFC 9000 grease version probe to Cloudflare 1.1.1.1)
-pkt = bytearray(1200)
-pkt[0] = 0xc0
-pkt[1:5] = b"\x0a\x0a\x0a\x0a"
-pkt[5] = 8
-pkt[6:14] = b"\x01" * 8
-pkt[14] = 8
-pkt[15:23] = b"\x11" * 8
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(1.2)
-try:
-    s.sendto(pkt, ("1.1.1.1", 443))
-    s.recvfrom(2048)
-    print("Outbound QUIC (UDP:443): OPEN (consider ./jio-centrum.sh block-quic if Jio QUIC stalls YouTube)")
-except socket.timeout:
-    print("Outbound QUIC (UDP:443): BLOCKED (clients cleanly fall back to TCP:443)")
-except Exception as e:
-    print(f"Outbound QUIC (UDP:443): probe skipped ({e})")
-finally:
-    s.close()
-PY
+  python3 "$ROOT/host_check.py" "$JIO_HOST" | tee -a "$report" >&2
 
   if [[ -n "$JIO_PASS" || -n "$JIO_TOKEN" ]]; then
     login

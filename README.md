@@ -6,14 +6,14 @@ Tested on:
 - **Dumb AP:** `JIDU6111` firmware `JIO_JIDU6J11_R2.0.18.2` (`/WCGI` JSON-RPC)
 - **Main Router (companion):** `JCOW404` firmware `SRCMTF1_JCOW404_R3.19.3` (`/platform.cgi` TeamF1)
 
-> True `setBridgeMode` RPCs return **HTTP 400** on `JIDU6111`. The working pattern is: **disable DHCP → move AP to a free high LAN IP (`.250`) → lock non-DFS Wi-Fi channels → disable MLD proxy → uplink LAN-to-LAN (WAN empty) → optimize the main router (`DHCP pool`, `DNS`, `QUIC UDP:443 block`, `IPv4-only mode`)**.
+> On JIDU6111, bridge calls return HTTP 400. Disable AP DHCP, use a free LAN address outside the main pool, and connect LAN to LAN. Leave the AP WAN port empty. Check the network before changing DNS or radio settings.
 
 ### Docs map (start here)
 
 | File | Purpose |
 |---|---|
 | [README.md](README.md) | Step-by-step AP conversion runbook (`jio-wcgi.sh`) & quick reference |
-| [OPTIMIZATION.md](OPTIMIZATION.md) | **Full end-to-end dual-router optimization playbook**, channel/IP plan, YouTube buffering root-cause analysis, and agent quick-start checklist |
+| [OPTIMIZATION.md](OPTIMIZATION.md) | Check router settings, client leases, Wi-Fi channels, and video stalls |
 | [FIRMWARE.md](FIRMWARE.md) | Verified RPCs, TeamF1 form quirks, and blocked methods for both `JIDU6111` and `JCOW404` |
 | [jio-wcgi.sh](jio-wcgi.sh) | CLI automation for the dumb `JIDU6111` AP (`/WCGI`) |
 | [jio-centrum.sh](jio-centrum.sh) | CLI companion automation for the `JCOW404` main router (`/platform.cgi`) |
@@ -37,11 +37,11 @@ Assumptions:
 [ ] 5. Static Wi‑Fi IP on Mac (so you survive DHCP-off)
 [ ] 6. disable-dhcp
 [ ] 7. set-lan-ip       → 192.168.1.250 (preflights for IP conflicts)
-[ ] 8. set-wifi-channel → lock 5 GHz Ch 149 (80MHz) + 2.4 GHz Ch 6 (20MHz)
+[ ] 8. Check radio-status and choose channels based on local interference.
 [ ] 9. disable-mld      → disable MLD/IGMP proxy on dumb AP
 [ ] 10. Unplug Jio WAN; cable main LAN → Jio LAN
 [ ] 11. Mac Wi‑Fi back to DHCP; run ./jio-wcgi.sh verify
-[ ] 12. (Companion) ./jio-centrum.sh optimize-all on 192.168.1.1 + reboot main router
+[ ] 12. Run ./jio-centrum.sh verify on the main network. Compare saved DNS with client leases.
 ```
 
 ---
@@ -177,9 +177,9 @@ Admin UI from now on: `https://192.168.1.250`
 
 ---
 
-## Step 3b — Lock Wi‑Fi channels (non‑DFS 5 GHz + 20 MHz 2.4 GHz) & disable MLD
+## Step 3b. Check Wi-Fi channels and MLD
 
-Out of the box, `channel` is `0` (`Auto`), which frequently picks **DFS Channel 100** (colliding with your main router or pausing for radar) and **40 MHz on 2.4 GHz**. Lock explicit non-overlapping channels (`149` at `80MHz` on 5 GHz and `6` at `20MHz` on 2.4 GHz — leaving Ch `36` and Ch `1` for your main router) and turn off MLD proxy:
+This example assumes the main router uses channel 36 at 80 MHz and channel 1 at 20 MHz. Check both floors first. If the AP reports Auto after a channel change, the firmware can pick a different channel later.
 
 ```bash
 ./jio-wcgi.sh radio-status
@@ -238,21 +238,16 @@ export JIO_HOST=192.168.1.250
 
 ---
 
-## Step 6 — Optimize the Companion Main Router (`jio-centrum.sh`)
+## Step 6. Check the main router
 
-Even with the dumb AP configured cleanly, `JIDU6111` firmware cannot stop broadcasting `pref=high` link-local IPv6 RAs, and Jio IPv6/QUIC paths frequently throttle uncached YouTube streams. If your main router is a **Jio Centrum (`JCOW404`)** at `192.168.1.1`, run the companion helper to apply all network-wide fixes for every device on your LAN:
+On a JCOW404, start with read-only checks. Use the main router credentials for this step.
 
 ```bash
-export CENTRUM_HOST=192.168.1.1
-export CENTRUM_USER=admin
-export CENTRUM_PASS='YOUR_MAIN_ROUTER_PASSWORD'
-
-./jio-centrum.sh status
-./jio-centrum.sh optimize-all
-./jio-centrum.sh verify
+CENTRUM_SCHEME=https ./jio-centrum.sh verify
 ```
 
-See [OPTIMIZATION.md](OPTIMIZATION.md) for the complete architecture, measured before/after benchmarks, and OpenWrt/SQM/WARP roadmap.
+Set `CENTRUM_PASS` to include router status. The host checks also work without a login.
+See [the reliability checks](OPTIMIZATION.md) before you change DHCP, IPv6, or firewall settings.
 
 ---
 
@@ -260,7 +255,7 @@ See [OPTIMIZATION.md](OPTIMIZATION.md) for the complete architecture, measured b
 
 - Keep Jio DHCP **off** forever in this setup.
 - Keep Jio WAN **empty**.
-- Keep 5 GHz locked off DFS/Auto (e.g. Ch `149` at `80MHz`) so it does not overlap the main router.
+- Check both active 5 GHz channels after reboots. Channels 149 and 157 share one 80 MHz block.
 - Admin: `https://192.168.1.250` with your admin password.
 - If an IPv4 conflict ever locks you out of the admin IP, connect over IPv6 link-local (`ndp -rn` / `dns-sd -B _http._tcp` to find its `fe80::...%en0`):
   `JIO_URL='https://[fe80::...%25en0]/WCGI' ./jio-wcgi.sh set-lan-ip`
@@ -280,21 +275,21 @@ See [FIRMWARE.md](FIRMWARE.md) for which RPCs work on this IDU build.
 ./jio-wcgi.sh disable-dhcp       # dhcpMode=1 (None)
 ./jio-wcgi.sh set-lan-ip         # requires JIO_LAN_IP=... (checks for conflicts first)
 ./jio-wcgi.sh radio-status       # inspect 5 GHz / 2.4 GHz channels, spacing, TX power
-./jio-wcgi.sh set-wifi-channel   # lock 5 GHz off Auto/DFS (default Ch 149 / 80MHz) + optional 2.4 GHz
+./jio-wcgi.sh set-wifi-channel   # request and verify the chosen channels
 ./jio-wcgi.sh disable-mld        # disable IPv6 MLD / IGMP proxy
 ./jio-wcgi.sh verify             # check gateway, ARP match, DHCP off, radios, IPv6 RAs, QUIC
 ./jio-wcgi.sh call METHOD [JSON_PARAMS]
 ./jio-wcgi.sh probe              # optional hidden-feature probes
-./jio-wcgi.sh probe-bridge       # proves bridge RPCs are 400 on this firmware
+./jio-wcgi.sh probe-bridge       # includes write attempts, skip during an audit
 
 # Companion Main Router (Jio Centrum JCOW404 /platform.cgi)
 ./jio-centrum.sh status          # read-only firmware, WAN/LAN stats, IP mode, DHCP, DNS, Wi-Fi, firewall
 ./jio-centrum.sh set-lan-dhcp    # pool .30-.240, 24h lease, Cloudflare DNS (1.1.1.1 / 1.0.0.1)
 ./jio-centrum.sh set-wifi        # lock 5 GHz Ch 36 (80MHz) + 2.4 GHz Ch 1 (20MHz)
 ./jio-centrum.sh block-quic      # drop outbound UDP:443 (QUIC) network-wide
-./jio-centrum.sh set-ipv4-only   # switch IP Mode to IPv4-only (reboot main router to stop radvd)
-./jio-centrum.sh optimize-all    # run all 4 main-router optimizations in safe order
-./jio-centrum.sh verify          # host-side ping/jitter, QUIC probe, IPv6 RA/prefix check
+./jio-centrum.sh set-ipv4-only   # can hide IPv6 controls while advertisements continue
+./jio-centrum.sh optimize-all    # changes DHCP, radios and both firewalls
+./jio-centrum.sh verify          # host checks and optional saved router settings
 ```
 
 Environment:
@@ -340,4 +335,4 @@ Outputs land in `out/<timestamp>/` (gitignored). Do not publish that folder.
 - This talks to **your** router’s local admin API on your LAN.
 - Changing LAN IP or DHCP can temporarily cut management access — use static Wi‑Fi first.
 - No warranty; firmware builds differ. If `doctor`/`dump` look different, adapt carefully.
-- Never commit `JIO_PASS`, tokens, or `out/` dumps.
+- Keep `out/` private. Earlier versions stored passwords and tokens there. Current diagnostic files can still contain network details and device settings.

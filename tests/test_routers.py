@@ -30,7 +30,7 @@ class Router(BaseHTTPRequestHandler):
             result = self.server.results.get(req["method"], {"status": "OK", "results": {}})
             self.reply(json.dumps({"result": result}))
         else:
-            form = dict((k, v[0]) for k, v in parse_qs(body.decode(), keep_blank_values=True).items())
+            form = {k: v[0] for k, v in parse_qs(body.decode(), keep_blank_values=True).items()}
             self.server.forms.append(form)
             self.reply(self.server.submit(form))
 
@@ -195,3 +195,52 @@ exec "{shutil.which(exe)}" "$@"
             "channel": "149", "currentChannel": "Auto - 149", "autoChannelStatus": True}}
         result = self.cli("wcgi", "radio-status")
         self.assertIn("WARNING", result.stderr)
+
+    def test_verify_scopes_dns_and_timeouts_to_this_host(self):
+        with (self.root / "sitecustomize.py").open("a") as config:
+            config.write("import platform\nplatform.system = lambda: 'Darwin'\n")
+        for name, body in {
+            "ping": "exit 0",
+            "route": "echo 'interface: en0'",
+            "ndp": "exit 0",
+            "ipconfig": """case "$1" in
+  getpacket) echo 'domain_name_server (ip_mult): {1.1.1.1, 1.0.0.1}' ;;
+  getv6packet) echo 'DNS_SERVERS (ipv6_mult): {2405:201:5801:cc5e::c0a8:101}' ;;
+esac""",
+        }.items():
+            exe = self.root / name
+            exe.write_text(f"#!/bin/sh\n{body}\n")
+            exe.chmod(0o700)
+        for tool in ("centrum", "wcgi"):
+            with self.subTest(tool=tool):
+                result = self.cli(tool, "verify", JIO_PASS="", CENTRUM_PASS="")
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertNotIn("clean IPv4-only LAN", output)
+                self.assertNotIn("BLOCKED", output)
+                self.assertIn("inconclusive", output)
+                self.assertIn("1.0.0.1", output)
+                self.assertIn("2405:201:5801:cc5e::c0a8:101", output)
+
+    def test_busy_session_stops_before_any_changes(self):
+        self.router.submit = lambda form: '<form id="tf1_forcedLoginForm"></form>'
+        result = self.cli("centrum", "optimize-all")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.router.forms), 1)
+        self.assertIn("session", result.stderr)
+
+    def test_saved_settings_are_separate_from_lease_observations(self):
+        self.router.pages.update({
+            "ipMode.html": '<input name="IPv6Enable" CHECKED value="1">',
+            "lanIPv6Config.html": (
+                '<select name="DNSServers"><option SELECTED value="3"></option></select>'
+                '<input name="PrimaryDns" value="2606:4700:4700::1111">'
+                '<input name="SecondaryDns" value="2606:4700:4700::1001">'
+            ),
+            "firewallRulesIPv6.html": '<tr class="gradeA"><td>Enabled Outbound QUIC_UDP443 Block Always No Schedule ANY ANY</td></tr>',
+        })
+        result = self.cli("centrum", "status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Saved IPv6 DNS", result.stdout)
+        self.assertIn("2606:4700:4700::1111", result.stdout)
+        self.assertIn("Enabled Outbound QUIC_UDP443", result.stdout)
