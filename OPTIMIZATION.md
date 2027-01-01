@@ -17,9 +17,9 @@ Everything here is fixed **at the network layer** so every client (laptops, phon
         ▼
 [Main Router — Jio Centrum JCOW404 (192.168.1.1)]
   • DHCP Pool:     192.168.1.30 – 192.168.1.240 (24h lease)
-  • DHCP DNS:      1.1.1.1 / 1.0.0.1 (Cloudflare)
+  • DHCP DNS:      IPv4 1.1.1.1 / 1.0.0.1 + IPv6 2606:4700:4700::1111 / ::1001 (domain: home.arpa)
   • Firewall:      Block outbound QUIC (UDP:443) on IPv4 & IPv6 → clean TCP:443
-  • 5 GHz Radio:   Plume Auto → Ch 157 (80 MHz, UNII-3 149–161)
+  • 5 GHz Radio:   Plume Auto (e.g. UNII-1 Ch 44/80 or UNII-3 Ch 157/80)
   • 2.4 GHz Radio: Plume Auto → Ch 6   (20 MHz)
         │
         │  Gigabit Ethernet (Main LAN → AP LAN; AP WAN stays EMPTY)
@@ -28,7 +28,7 @@ Everything here is fixed **at the network layer** so every client (laptops, phon
   • Static LAN IP: 192.168.1.250 (outside DHCP pool & low static gear)
   • IPv4 DHCP:     OFF (dhcpMode="1")
   • MLD / IGMP:    OFF (mldStatus=false)
-  • 5 GHz Radio:   Ch 36 (80 MHz, non-DFS UNII-1 36–48 — immune to Plume!)
+  • 5 GHz Radio:   Opposite clean non-DFS 80 MHz block (e.g. UNII-3 Ch 149/80 when Main + neighbors are on UNII-1)
   • 2.4 GHz Radio: Ch 1  (20 MHz — non-overlapping with Main Ch 6)
         │
         ▼
@@ -48,10 +48,10 @@ Everything here is fixed **at the network layer** so every client (laptops, phon
 
 | Band | Main Router (`192.168.1.1`, Plume-managed) | Dumb AP (`192.168.1.250`, no WAN) | Why |
 |---|---|---|---|
-| **5 GHz** | **Ch 157** (`80 MHz`, covers 149–161) | **Ch 36** (`80 MHz`, covers 36–48) | Both are **non-DFS** in `IN`, zero overlap, avoids DFS Ch 100 radar pauses |
+| **5 GHz** | Plume Auto (e.g. **Ch 44** UNII-1 or **Ch 157** UNII-3, `80 MHz`) | **Opposite clean non-DFS block**: **Ch 149** (`80 MHz`, covers 149–161) if Main/neighbors occupy UNII-1 (`36–48`), or **Ch 36** (`80 MHz`) if Main occupies UNII-3 | Both UNII-1 (`36–48`) and UNII-3 (`149–161`) are **non-DFS** in `IN`, zero overlap, avoids DFS Ch 100 radar pauses |
 | **2.4 GHz** | **Ch 6** (`20 MHz`) | **Ch 1** (`20 MHz`) | Non-overlapping 20 MHz blocks; avoids 40 MHz co-channel splatter |
 
-> **Verified Plume quirk (`JCOW404`):** `JCOW404` builds with `tf1_hidden_plumeRadio=1` reset `192.168.1.1`'s channels back to `Auto` after reboot (landing on 5 GHz `157/80` + 2.4 GHz `Ch 6`). Because the dumb `JIDU6111` AP has no WAN access, Plume can **never** touch it — always inspect `192.168.1.1` first (`./jio-centrum.sh status`) and lock `192.168.1.250` to the **opposite** non-DFS block (`Ch 36/80MHz` + `Ch 1/20MHz`).
+> **Verified Plume quirk (`JCOW404`):** `JCOW404` builds with `tf1_hidden_plumeRadio=1` reset `192.168.1.1`'s channels back to `Auto` and can dynamically hop 5 GHz between UNII-3 (`157/80`) and UNII-1 (`44/80`). Because the dumb `JIDU6111` AP has no WAN access, Plume can **never** touch it — always inspect both `./jio-centrum.sh status` AND local neighbor 5 GHz occupancy (`system_profiler SPAirPortDataType` on macOS), then lock `192.168.1.250` to the cleaner opposite non-DFS 80 MHz block (e.g. `Ch 149/80MHz` + `Ch 1/20MHz`).
 
 ---
 
@@ -89,9 +89,13 @@ These are real failure modes measured on a 100 Mbps symmetrical JioFiber line wh
 - **Root cause:** Both Jio routers default to `Auto` channel, frequently landing on the same 80 MHz DFS Channel 100 block (and 40 MHz on 2.4 GHz).
 - **Network-level fix:** Lock explicit non-DFS, non-overlapping channels on both boxes (`./jio-wcgi.sh set-wifi-channel` + `./jio-centrum.sh set-wifi`). In live testing this improved SNR from 34 → 39 dB, cut AP jitter 9× (6.5 ms → 0.71 ms), and dropped ongoing 5 GHz TX errors to **0**.
 
-### 5. Direct Fast DNS via DHCP
+### 5. Direct Fast Dual-Stack DNS & Clean Search Domain via DHCP / DHCPv6
 
-- **Fix:** Configure main router DHCP to hand out `1.1.1.1` / `1.0.0.1` directly (`CENTRUM_DNS_MODE=3` in `./jio-centrum.sh set-lan-dhcp`), bypassing the router's small DNS proxy cache and ISP DNS.
+- **Root cause:** Stock `JCOW404` defaults to `DNS Proxy` (`1`) on both `lanIPv4Config.html` and `lanIPv6Config.html` (forwarding queries to Jio ISP DNS) and ships `DomainName=www.google.com` on `lanIPv6Config.html` (injecting `search domain: www.google.com` onto LAN clients).
+- **Fix:**
+  1. IPv4 DHCP: hand out `1.1.1.1` / `1.0.0.1` directly (`./jio-centrum.sh set-lan-dhcp`, `CENTRUM_DNS_MODE=3`).
+  2. IPv6 LAN: hand out `2606:4700:4700::1111` / `2606:4700:4700::1001` directly and set `DomainName=home.arpa` (`./jio-centrum.sh set-lan-ipv6`, included in `optimize-all`).
+  3. **Post-reboot note:** On `JCOW404` reboot, TR-069/boot resets IPv4 DHCP DNS back to `DNS Proxy` (1h lease) while preserving the `.30–.240` pool and QUIC firewall rules — re-run `./jio-centrum.sh set-lan-dhcp` after any main-router reboot.
 
 ---
 
@@ -133,14 +137,15 @@ export CENTRUM_HOST=192.168.1.1 CENTRUM_USER=admin CENTRUM_PASS='YOUR_ROUTER_PAS
 ### Full Apply Order (Safe, Zero-Lockout Sequence)
 
 ```bash
-# A. Main Jio Centrum Router (192.168.1.1) — inspect active Plume channels & optimize DHCP/DNS/QUIC
+# A. Main Jio Centrum Router (192.168.1.1) — inspect active Plume channels & optimize IPv4/IPv6 DHCP+DNS+QUIC
 export CENTRUM_HOST=192.168.1.1 CENTRUM_USER=admin CENTRUM_PASS='YOUR_ROUTER_PASS'
 ./jio-centrum.sh status
 ./jio-centrum.sh optimize-all
 
-# B. Dumb Jio AP (192.168.1.250) — lock to the OPPOSITE non-DFS block from 192.168.1.1 (e.g. Ch 36 + Ch 1 when main is on 157 + Ch 6)
+# B. Dumb Jio AP (192.168.1.250) — lock to the OPPOSITE clean non-DFS block from 192.168.1.1 + neighbors
+#    (e.g. Ch 149/80MHz + Ch 1/20MHz when 192.168.1.1/neighbors occupy UNII-1 36–48; or Ch 36/80MHz when Main is on 149–161)
 export JIO_HOST=192.168.1.250 JIO_USER=admin JIO_PASS='YOUR_AP_PASS' JIO_SCHEME=https
-JIO_WIFI_5G_CHANNEL=36 JIO_WIFI_24G_CHANNEL=1 JIO_WIFI_24G_SPACING=20MHz ./jio-wcgi.sh set-wifi-channel
+JIO_WIFI_5G_CHANNEL=149 JIO_WIFI_24G_CHANNEL=1 JIO_WIFI_24G_SPACING=20MHz ./jio-wcgi.sh set-wifi-channel
 ./jio-wcgi.sh disable-mld
 
 # C. End-to-end verification
@@ -154,8 +159,9 @@ JIO_WIFI_5G_CHANNEL=36 JIO_WIFI_24G_CHANNEL=1 JIO_WIFI_24G_SPACING=20MHz ./jio-w
 
 Even with both Jio boxes fully tuned, two limitations remain baked into stock Jio firmware:
 
-1. **Uplink bufferbloat (~400 ms under full upload load / ~150 RPM):** Stock `JCOW404` lacks **CAKE / `fq_codel` SQM** (`qosConfig.html` and `wmmConfig.html` are gated/unavailable). If CCTV cloud backups or heavy uploads saturate your uplink while streaming, latency spikes.
-   - **Fix:** Place an **OpenWrt / GL.iNet / UniFi router** behind `192.168.1.1` (Jio in Bridge Mode or DMZ) running **SQM CAKE** shaped to ~90% of line rate (e.g. `75 Mbps down / 90 Mbps up`).
-2. **Occasional peak-hour Jio IPv4 GGC peering dips:** On rare evenings, even Jio's IPv4 YouTube cache-miss backhaul can dip temporarily.
+1. **Uplink bufferbloat (~400 ms under full upload load / ~150 RPM):** Stock `JCOW404` lacks **CAKE / `fq_codel` SQM** (`wmm.html`, `dscpMapping.html`, `cosMapping.html`, and `policies.html` are all gated `401`). If CCTV cloud backups or heavy uploads saturate your uplink while streaming, latency spikes.
+   - **Fix:** Place an **OpenWrt / GL.iNet / UniFi router** behind `192.168.1.1` using `JCOW404`'s built-in per-port **Bridge Mode (`bridgeMode.html`, `LAN 1–4`)** (or DMZ) running **SQM CAKE** shaped to ~90% of line rate (e.g. `75 Mbps down / 90 Mbps up`).
+2. **Occasional peak-hour Jio IPv4 GGC peering dips & CGNAT (`10.x.x.x` WAN):** Standard JioFiber IPv4 WAN sits behind CGNAT (use Tailscale or Cloudflare Tunnel for inbound access), and on rare evenings Jio's IPv4 YouTube cache-miss backhaul can dip temporarily.
    - **Fix:** On an OpenWrt/GL.iNet main router, add a **Cloudflare WARP WireGuard interface** with policy-based routing (PBR) for `googlevideo.com` / `youtube.com` (keeping LAN and VPN/Tailscale subnets direct). This routes YouTube off Jio's ASN (`AS55836`) onto Google's direct India edge for every device on the network.
 3. **Single-SSID roaming without a mesh controller:** If both `192.168.1.1` and `192.168.1.250` broadcast the same SSID without 802.11k/v/r coordination, walking between floors can cause clients to stick to the farther AP. Either give each floor a distinct SSID (e.g. `Ground_5G` vs `First_Floor`) or migrate both APs to a true mesh / controller system.
+4. **No SSH/Telnet management shell:** Verified across all 80 `JCOW404` pages (`webManagement.html` only toggles `Block LMUI from WiFi`) and `JIDU6111` `/WCGI` — neither stock Jio firmware exposes SSH or Telnet management access.
