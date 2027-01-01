@@ -54,6 +54,11 @@ class Toolkit(unittest.TestCase):
         self.addCleanup(self.router.server_close)
         threading.Thread(target=self.router.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(self.router.shutdown)
+        (self.root / "sitecustomize.py").write_text("""import socket
+def no_reply(*args):
+    raise socket.timeout()
+socket.socket.sendto = no_reply
+""")
         for exe in ("curl", "python3"):
             path = self.root / exe
             path.write_text(f"""#!/bin/sh
@@ -64,7 +69,7 @@ exec "{shutil.which(exe)}" "$@"
 
     def cli(self, name, action, **kwargs):
         host = f"127.0.0.1:{self.router.server_port}"
-        env = dict(PATH=f"{self.root}:{os.environ['PATH']}", TRACE=str(self.root / "args"),
+        env = dict(PYTHONPATH=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}", TRACE=str(self.root / "args"),
                    JIO_HOST=host, JIO_URL=f"http://{host}/WCGI", JIO_PASS=PASSWORD, JIO_OUT=str(self.root / "out"),
                    CENTRUM_HOST=host, CENTRUM_PASS=PASSWORD, CENTRUM_YES="1", JIO_YES="1")
         env.update(kwargs)
@@ -72,15 +77,17 @@ exec "{shutil.which(exe)}" "$@"
                               capture_output=True, timeout=15)
 
     def check_private(self, result):
-        logs = result.stdout + result.stderr
+        logs = (result.stdout + result.stderr).encode()
         for path in self.root.rglob("*"):
             if path.is_file():
-                logs += path.read_text()
+                logs += path.read_bytes()
         for secret in ("dummy", TOKEN):
-            self.assertNotIn(secret, logs)
+            self.assertNotIn(secret.encode(), logs)
 
     def test_centrum_password(self):
+        self.router.pages["ipMode.html"] = '<input name="IPv6Enable" CHECKED value="1">'
         result = self.cli("centrum", "status")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.router.forms[0]["users.password"], PASSWORD)
         self.check_private(result)
 
@@ -99,3 +106,57 @@ exec "{shutil.which(exe)}" "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len([r for r, _ in self.router.calls if r["method"] == "login"]), 1)
         self.check_private(result)
+
+    def test_each_firewall_form_uses_its_own_token(self):
+        pages = {"customServices.html": "QUIC_UDP443 UDP 443-443",
+                 "firewallRules.html": "Enabled QUIC_UDP443 Block Always No Schedule ANY ANY",
+                 "firewallRulesIPv6.html": "Enabled Outbound QUIC_UDP443 Block Always No Schedule ANY ANY"}
+        for page in pages:
+            self.router.pages[page] = f'<input name="token" value="add-{page}">'
+
+        def submit(form):
+            page = form["thispage"]
+            if page not in pages:
+                return ""
+            if "add" in form.values():
+                return f'<input name="token" value="save-{page}">'
+            self.router.pages[page] = f'<tr class="gradeA"><td>{pages[page]}</td></tr>'
+            return '<div class="msgSuccess"><p>Operation succeeded</p></div>'
+
+        self.router.submit = submit
+        result = self.cli("centrum", "block-quic")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tokens = [f.get("token") for f in self.router.forms if f["thispage"] in pages]
+        self.assertEqual(tokens, [f"{step}-{page}" for page in pages for step in ("add", "save")])
+
+    def test_disabled_rule_is_not_a_block(self):
+        self.router.pages.update({
+            "customServices.html": '<tr class="gradeA"><td>QUIC_UDP443 UDP 443-443</td></tr>',
+            "firewallRules.html": '<tr class="gradeA"><td>Disabled QUIC_UDP443 Block Always No Schedule ANY ANY</td></tr>',
+            "firewallRulesIPv6.html": '<tr class="gradeA"><td>Enabled Outbound QUIC_UDP443 Block Always No Schedule ANY ANY</td></tr>'})
+        result = self.cli("centrum", "block-quic")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any("Save" in form.values() for form in self.router.forms))
+
+    def test_missing_token_stops_dhcp(self):
+        self.router.pages["lanIPv4Config.html"] = (
+            '<input name="StaticIp" value="192.168.1.1"><input name="NetMask" value="255.255.255.0">'
+        )
+        result = self.cli("centrum", "set-lan-dhcp")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any("Save" in form.values() for form in self.router.forms))
+
+    def test_dhcp_readback(self):
+        page = "lanIPv4Config.html"
+        fields = {"StaticIp": "192.168.1.1", "NetMask": "255.255.255.0",
+                  "dhcpStartIP": "192.168.1.30", "dhcpStopIP": "192.168.1.240",
+                  "dhcpLeaseTime": "24", "PrimaryDns": "1.1.1.1", "SecondaryDns": "1.0.0.1"}
+        html = ''.join(f'<input name="{k}" value="{v}">' for k, v in fields.items())
+        html += '<input name="token" value="a"><select name="DNSServers"><option SELECTED value="1"></option></select>'
+        self.router.pages[page] = html
+        self.router.submit = lambda form: '<div class="msgSuccess"><p>Operation succeeded</p></div>'
+        result = self.cli("centrum", "optimize-all")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([f["thispage"] for f in self.router.forms if "Save" in f.values()], [page])
+        self.router.pages[page] = html.replace('SELECTED value="1"', 'SELECTED value="3"')
+        self.assertEqual(self.cli("centrum", "set-lan-dhcp").returncode, 0)

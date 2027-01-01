@@ -5,3 +5,4 @@ Run `python3 -m unittest discover -s tests` after changing the CLIs. The tests u
 | Rule | Enforcement |
 | --- | --- |
 | Keep login passwords and bearer tokens out of process arguments, diagnostics, and saved login files. | The clients send curl input through stdin. `test_centrum_password`, `test_ap_session`, and `test_ap_rejection` check the arguments and output. |
+| Submit the current TeamF1 token for each Add and Save. Stop on missing tokens, rejected saves, or unexpected readback. | `CentrumClient.submit` and `save` handle forms. The offline DHCP and firewall cases cover stale settings and disabled rules. |
