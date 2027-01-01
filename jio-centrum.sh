@@ -2,14 +2,11 @@
 # Jio Centrum Home Gateway (TeamF1 /platform.cgi) companion helper.
 #
 # Tested on: JCOW404 firmware SRCMTF1_JCOW404_R3.19.3.
-# Pairs with jio-wcgi.sh (dumb JIDU6111 AP) to apply network-wide fixes
-# for all LAN clients: DHCP pool protection, non-overlapping non-DFS Wi-Fi,
-# Cloudflare DNS via DHCP, network-wide QUIC (UDP:443) drop, and IPv4-only mode.
+# Use verify to compare host observations with the router's saved settings.
 #
 # Usage:
 #   export CENTRUM_HOST=192.168.1.1 CENTRUM_USER=admin CENTRUM_PASS='...'
 #   ./jio-centrum.sh status
-#   ./jio-centrum.sh optimize-all
 #   ./jio-centrum.sh verify
 
 set -euo pipefail
@@ -56,11 +53,11 @@ Quick start:
 Commands:
   status          Read-only inventory (firmware, WAN/LAN errors, IP mode, DHCP, IPv4+IPv6 DNS, Wi-Fi, firewall, DoS, Bridge)
   set-lan-dhcp    Set DHCP pool (.30-.240), lease (24h), and IPv4 DHCP DNS (default 1.1.1.1 / 1.0.0.1)
-  set-lan-ipv6    Set IPv6 LAN DNS (default 2606:4700:4700::1111 / ::1001) and clean DomainName (home.arpa)
-  set-wifi        Lock 5 GHz (default Ch 36 / 80MHz) and 2.4 GHz (default Ch 1 / 20MHz)
+  set-lan-ipv6    Set IPv6 LAN DNS (default 2606:4700:4700::1111 / ::1001) and search domain (home.arpa)
+  set-wifi        Request 5 GHz (default Ch 36 / 80MHz) and 2.4 GHz (default Ch 1 / 20MHz)
   block-quic      Idempotently add QUIC_UDP443 (UDP:443) service + Block Always firewall rule (IPv4 + IPv6)
-  set-ipv4-only   Switch IP Mode to IPv4-only (IPv6Enable=0; note: triggers reboot and locks IPv6 UI pages)
-  optimize-all    Run set-lan-dhcp, set-lan-ipv6, set-wifi, and block-quic (IPv4 + IPv6) in safe order
+  set-ipv4-only   Switch IP Mode to IPv4-only (IPv6Enable=0; triggers reboot and may hide IPv6 controls)
+  optimize-all    Run set-lan-dhcp, set-lan-ipv6, set-wifi, and block-quic (IPv4 + IPv6) in sequence
   verify          Host-side check (gateway ping/jitter, IPv4/IPv6 QUIC probes, IPv6 RA/prefix)
 
 Environment:
@@ -89,6 +86,9 @@ EOF
 
 run_py() {
   local action="$1"
+  if [[ "$action" == verify ]]; then
+    python3 "$(dirname "$0")/host_check.py"
+  fi
   CENTRUM_ACTION="$action" \
   CENTRUM_HOST="$CENTRUM_HOST" \
   CENTRUM_USER="$CENTRUM_USER" \
@@ -113,14 +113,15 @@ run_py() {
   CENTRUM_24G_CHANNEL="$CENTRUM_24G_CHANNEL" \
   CENTRUM_24G_WIDTH="$CENTRUM_24G_WIDTH" \
   CENTRUM_24G_POWER="$CENTRUM_24G_POWER" \
-  python3 - <<'PY'
-import os, platform, re, socket, subprocess, sys, tempfile, time
+  python3 - 3<&0 <<'PY'
+import os, re, subprocess, sys, tempfile
+from urllib.parse import urlencode
 
 E = os.environ
 ACTION = E["CENTRUM_ACTION"]
 HOST = E["CENTRUM_HOST"]
 USER = E["CENTRUM_USER"]
-PASS = E.get("CENTRUM_PASS", "")
+PASS = E.pop("CENTRUM_PASS", "")
 SCHEME = E.get("CENTRUM_SCHEME", "http")
 BASE = f"{SCHEME}://{HOST}"
 YES = E.get("CENTRUM_YES") == "1"
@@ -134,35 +135,12 @@ def die(msg):
 def confirm(prompt):
     if YES:
         return
-    try:
-        ans = input(f"{prompt} Type YES: ")
-    except EOFError:
+    print(f"{prompt} Type YES: ", end="", flush=True)
+    ans = os.fdopen(3, closefd=False).readline()
+    if not ans:
         die("aborted (non-interactive stdin; pass CENTRUM_YES=1 to confirm)")
     if ans.strip() != "YES":
         die("aborted")
-
-
-def probe_quic(target_ip="1.1.1.1", family=socket.AF_INET):
-    pkt = bytearray(1200)
-    pkt[0] = 0xC0
-    pkt[1:5] = b"\x0a\x0a\x0a\x0a"
-    pkt[5] = 8
-    pkt[6:14] = b"\x01" * 8
-    pkt[14] = 8
-    pkt[15:23] = b"\x11" * 8
-    s = socket.socket(family, socket.SOCK_DGRAM)
-    s.settimeout(1.2)
-    addr = (target_ip, 443) if family == socket.AF_INET else (target_ip, 443, 0, 0)
-    try:
-        s.sendto(pkt, addr)
-        s.recvfrom(2048)
-        return "OPEN"
-    except socket.timeout:
-        return "BLOCKED"
-    except Exception as e:
-        return f"ERR({e})"
-    finally:
-        s.close()
 
 
 class CentrumClient:
@@ -191,7 +169,7 @@ class CentrumClient:
     def get(self, page):
         return subprocess.check_output(
             [
-                "curl", "-k", "-sS", "--connect-timeout", "5", "--max-time", "12",
+                "curl", "-q", "-k", "-fsS", "--connect-timeout", "5", "--max-time", "12",
                 "-b", self.cookie, "-c", self.cookie,
                 "-H", f"Referer: {BASE}/platform.cgi",
                 f"{BASE}/platform.cgi?page={page}",
@@ -202,15 +180,30 @@ class CentrumClient:
 
     def post(self, data):
         cmd = [
-            "curl", "-k", "-sS", "-L", "--connect-timeout", "5", "--max-time", "15",
+            "curl", "-q", "-k", "-fsS", "-L", "--connect-timeout", "5", "--max-time", "15",
             "-b", self.cookie, "-c", self.cookie,
             "-H", f"Referer: {BASE}/platform.cgi",
             "-H", f"Origin: {BASE}",
             "-X", "POST", f"{BASE}/platform.cgi",
         ]
-        for k, v in data:
-            cmd += ["--data-urlencode", f"{k}={v}"]
-        return subprocess.check_output(cmd, text=True, errors="replace")
+        cmd += ["--data-binary", "@-"]
+        return subprocess.check_output(cmd, input=urlencode(data), text=True, errors="replace")
+
+    def submit(self, page, html, fields):
+        token = self.token(html)
+        if not token:
+            die(f"{page} has no form token. Check the session before retrying.")
+        result = self.post([("thispage", page), ("token", token), *fields])
+        if "loginForm" in result or "401 Unauthorized" in result or "INVALID_PARAMETERS" in result:
+            die(f"{page} rejected the form. Check the session and settings.")
+        return result
+
+    def save(self, page, html, fields):
+        result = self.submit(page, html, fields)
+        messages = self.msgs(result)
+        if not any("Operation succeeded" in msg for msg in messages):
+            die(f"{page} did not confirm the save. Check status before retrying.")
+        return self.get(page)
 
     @staticmethod
     def token(html):
@@ -235,7 +228,7 @@ class CentrumClient:
         if not PASS:
             die("Set CENTRUM_PASS before calling router commands")
         subprocess.run(
-            ["curl", "-k", "-sS", "--connect-timeout", "5", "-c", self.cookie, f"{BASE}/"],
+            ["curl", "-q", "-k", "-fsS", "--connect-timeout", "5", "--max-time", "12", "-c", self.cookie, f"{BASE}/"],
             capture_output=True,
         )
         body = self.post([
@@ -244,6 +237,8 @@ class CentrumClient:
             ("users.password", PASS),
             ("button.login.users.dashboard", "Login"),
         ])
+        if re.search(r'<form\b[^>]*tf1_forcedLoginForm', body, re.I):
+            die("Another router session is active. Wait for it to expire.")
         if "loginForm" in body or "401 Unauthorized" in body:
             msgs = self.msgs(body)
             die(f"Login failed on {BASE} (msgs={msgs}). Wait if rate-limited or check CENTRUM_PASS.")
@@ -253,7 +248,7 @@ class CentrumClient:
 
 def val_of(html, name):
     m = re.search(rf'name="{re.escape(name)}"[^>]*value="([^"]*)"|value="([^"]*)"[^>]*name="{re.escape(name)}"', html)
-    return (m.group(1) or m.group(2)) if m else "?"
+    return m.group(m.lastindex) if m else "?"
 
 
 def sel_of(html, name):
@@ -278,20 +273,21 @@ def cmd_status(c):
             print(f"  {label}: {m.group(1)}")
 
     ipm = c.get("ipMode.html")
-    ipv6_on = bool(re.search(r'CHECKED[^>]*value="1"|value="1"[^>]*CHECKED', ipm, re.I))
+    ipv6_on = ip_mode(ipm) == "1"
     print(f"  IP Mode: {'IPv4 / IPv6 (dual-stack)' if ipv6_on else 'IPv4 only (IPv6Enable=0)'}")
 
     lan = c.get("lanIPv4Config.html")
     dns_mode_map = {"1": "DNS Proxy", "2": "ISP DNS", "3": "Custom DNS"}
-    dm = sel_of(lan, "DNSServers")
     print(f"  LAN IPv4: {val_of(lan, 'StaticIp')} / {val_of(lan, 'NetMask')}")
     print(f"  DHCP Pool: {val_of(lan, 'dhcpStartIP')} - {val_of(lan, 'dhcpStopIP')} (lease {val_of(lan, 'dhcpLeaseTime')}h)")
-    print(f"  DHCP DNS (IPv4): mode={dns_mode_map.get(dm, dm)} primary={val_of(lan, 'PrimaryDns')} secondary={val_of(lan, 'SecondaryDns')}")
-
+    pages = {"IPv4": lan}
     if ipv6_on:
-        lan6 = c.get("lanIPv6Config.html")
-        dm6 = sel_of(lan6, "DNSServers")
-        print(f"  DHCP DNS (IPv6): mode={dns_mode_map.get(dm6, dm6)} primary={val_of(lan6, 'PrimaryDns')} secondary={val_of(lan6, 'SecondaryDns')} domain={val_of(lan6, 'DomainName')}")
+        pages["IPv6"] = c.get("lanIPv6Config.html")
+    for version, page in pages.items():
+        mode = sel_of(page, "DNSServers")
+        servers = f"{val_of(page, 'PrimaryDns')}, {val_of(page, 'SecondaryDns')}" if mode == "3" else ""
+        extra = f" domain={val_of(page, 'DomainName')}" if version == "IPv6" else ""
+        print(f"  Saved {version} DNS: {dns_mode_map.get(mode, mode)} {servers}{extra}")
 
     r5 = c.get("radioBasicConfig5GHz.html")
     r24 = c.get("radioBasicConfig24GHz.html")
@@ -300,23 +296,15 @@ def cmd_status(c):
     print(f"  5 GHz Radio: configured={d5.get('hdWlanChannel','?')} active={d5.get('hdWlanAutoChannel','?')} width={d5.get('hdWlanChannelWidth','?')}MHz")
     print(f"  2.4 GHz Radio: configured={d24.get('hdWlanChannel','?')} active={d24.get('hdWlanAutoChannel','?')} width={d24.get('hdWlanChannelWidth','?')}MHz")
 
-    fw = c.get("firewallRules.html")
-    rows = [
-        re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r)).strip()
-        for r in re.findall(r'<tr[^>]*class="gradeA"[^>]*>.*?</tr>', fw, re.S)
-    ]
-    print(f"  IPv4 Firewall Rules ({len(rows)}):")
-    for row in rows:
-        print(f"    - {row}")
-
+    firewalls = {"IPv4": "firewallRules.html"}
     if ipv6_on:
-        fw6 = c.get("firewallRulesIPv6.html")
-        rows6 = [
-            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r)).strip()
-            for r in re.findall(r'<tr[^>]*class="gradeA"[^>]*>.*?</tr>', fw6, re.S)
-        ]
-        print(f"  IPv6 Firewall Rules ({len(rows6)}):")
-        for row in rows6:
+        firewalls["IPv6"] = "firewallRulesIPv6.html"
+    for version, page in firewalls.items():
+        print(f"  {version} firewall configuration:")
+        rows = list(table_rows(c.get(page), rules_only=True))
+        if not rows:
+            print("    No rule rows observed.")
+        for row in rows:
             print(f"    - {row}")
 
     dos = c.get("dosDDoSPrevention.html")
@@ -348,13 +336,11 @@ def cmd_set_lan_dhcp(c):
     confirm("Apply LAN IPv4 DHCP & DNS settings?")
 
     h = c.get("lanIPv4Config.html")
-    tok = c.token(h)
-    static_ip = val_of(h, "StaticIp") or HOST
-    mask = val_of(h, "NetMask") or "255.255.255.0"
-    # TeamF1 rejects disabled fields with INVALID_PARAMETERS; only send Primary/Secondary when mode=3.
+    static_ip = val_of(h, "StaticIp")
+    mask = val_of(h, "NetMask")
+    if not static_ip or not mask or "?" in (static_ip, mask):
+        die("Cannot read the existing LAN address and mask. No DHCP settings submitted.")
     payload = [
-        ("thispage", "lanIPv4Config.html"),
-        ("token", tok),
         ("StaticIp", static_ip),
         ("NetMask", mask),
         ("dhcpMode", "1"),
@@ -362,13 +348,25 @@ def cmd_set_lan_dhcp(c):
         ("dhcpStopIP", stop_ip),
         ("DNSServers", dns_mode),
         ("dhcpLeaseTime", lease),
-        ("button.config.lanIPv4Config.lanIPv4Config.-1", "Save"),
     ]
     if dns_mode == "3":
-        payload.insert(8, ("PrimaryDns", pri_dns))
-        payload.insert(9, ("SecondaryDns", sec_dns))
-    res = c.post(payload)
-    print("  Result:", c.msgs(res))
+        payload.extend([("PrimaryDns", pri_dns), ("SecondaryDns", sec_dns)])
+    saved = c.save("lanIPv4Config.html", h, [
+        *payload, ("button.config.lanIPv4Config.lanIPv4Config.-1", "Save"),
+    ])
+    for key, expected in payload:
+        if key == "dhcpMode":
+            continue
+        actual = sel_of(saved, key) if key == "DNSServers" else val_of(saved, key)
+        if actual != expected:
+            die(f"DHCP readback mismatch for {key}. Expected {expected}, got {actual}.")
+    print("  Saved IPv4 pool and DNS match. Check a renewed client lease separately.")
+
+
+def check_radio(html, channel, width):
+    fields = dict(re.findall(r'id="(hdWlanChannel|hdWlanChannelWidth)"[^>]*value="([^"]+)"', html))
+    if fields.get("hdWlanChannel") != channel or fields.get("hdWlanChannelWidth") != width:
+        die(f"Radio readback does not match channel {channel} at {width} MHz. Check status.")
 
 
 def cmd_set_lan_ipv6(c):
@@ -387,10 +385,10 @@ def cmd_set_lan_ipv6(c):
 
     static_ip = val_of(h, "StaticIp")
     prefix_len = val_of(h, "PrefixLength") or "64"
+    if not static_ip or "?" in (static_ip, prefix_len):
+        die("Cannot read existing LAN IPv6 address and prefix length. No settings submitted.")
     # Stateless mode (dhcpMode=1, dhcpv6Mode=1): omit disabled relayGw & dhcpLeaseTime.
     payload = [
-        ("thispage", "lanIPv6Config.html"),
-        ("token", c.token(h)),
         ("StaticIp", static_ip),
         ("PrefixLength", prefix_len),
         ("dhcpv6Mode", "1"),
@@ -398,13 +396,19 @@ def cmd_set_lan_ipv6(c):
         ("DomainName", domain),
         ("DNSServers", dns_mode),
         ("prefixDelegation", "1"),
-        ("button.ipv6Config.lanIPv6Config.lanIPv6Config", "Save"),
     ]
     if dns_mode == "3":
-        payload.insert(8, ("PrimaryDns", pri_dns))
-        payload.insert(9, ("SecondaryDns", sec_dns))
-    res = c.post(payload)
-    print("  Result:", c.msgs(res))
+        payload.extend([("PrimaryDns", pri_dns), ("SecondaryDns", sec_dns)])
+    saved = c.save("lanIPv6Config.html", h, [
+        *payload, ("button.ipv6Config.lanIPv6Config.lanIPv6Config", "Save"),
+    ])
+    for key, expected in payload:
+        if key in ("dhcpv6Mode", "dhcpMode", "prefixDelegation"):
+            continue
+        actual = sel_of(saved, key) if key == "DNSServers" else val_of(saved, key)
+        if actual != expected:
+            die(f"IPv6 DHCP readback mismatch for {key}. Expected {expected}, got {actual}.")
+    print("  Saved IPv6 DNS and domain match. Check a renewed dual-stack client lease separately.")
 
 
 def cmd_set_wifi(c):
@@ -416,9 +420,7 @@ def cmd_set_wifi(c):
     confirm("Apply Wi-Fi channel locks on main router?")
 
     h5 = c.get("radioBasicConfig5GHz.html")
-    r5 = c.post([
-        ("thispage", "radioBasicConfig5GHz.html"),
-        ("token", c.token(h5)),
+    r5 = c.save("radioBasicConfig5GHz.html", h5, [
         ("REGION", region),
         ("dot11GlobalConfig.country", country),
         ("band", "a"),
@@ -430,12 +432,10 @@ def cmd_set_wifi(c):
         ("txRate", "0"),
         ("button.config.radioBasicConfig5GHz.radioBasicConfig5GHz.-1", "Save"),
     ])
-    print("  5 GHz Result:", c.msgs(r5))
+    check_radio(r5, ch5, w5)
 
     h24 = c.get("radioBasicConfig24GHz.html")
-    r24 = c.post([
-        ("thispage", "radioBasicConfig24GHz.html"),
-        ("token", c.token(h24)),
+    r24 = c.save("radioBasicConfig24GHz.html", h24, [
         ("REGION", region),
         ("dot11GlobalConfig.country", country),
         ("band", "b"),
@@ -447,103 +447,77 @@ def cmd_set_wifi(c):
         ("txRate", "0"),
         ("button.config.radioBasicConfig24GHz.radioBasicConfig24GHz.-1", "Save"),
     ])
-    print("  2.4 GHz Result:", c.msgs(r24))
+    check_radio(r24, ch24, w24)
+
+
+def table_rows(html, rules_only=False):
+    for attrs, row in re.findall(r"<tr\b([^>]*)>(.*?)</tr>", html, re.S | re.I):
+        if rules_only and 'class="gradeA"' not in attrs:
+            continue
+        yield re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", row)).strip()
+
+
+def ensure_quic(c, page, add, save, fields, expected):
+    def matches(html):
+        rows = [row for row in table_rows(html) if "QUIC_UDP443" in row.split()]
+        if rows and rows != [expected]:
+            die(f"Conflicting QUIC_UDP443 entry on {page}. Check the existing row before retrying.")
+        return bool(rows)
+
+    html = c.get(page)
+    if not matches(html):
+        modal = c.submit(page, html, [(add, "add")])
+        saved = c.save(page, modal, [("ServiceName", "QUIC_UDP443"), *fields, (save, "Save")])
+        if not matches(saved):
+            die(f"Missing QUIC_UDP443 entry on {page} after save.")
+    print(f"  {page} configuration verified. {expected}")
 
 
 def cmd_block_quic(c):
-    print("PLAN block-quic: add QUIC_UDP443 (UDP:443) service + Block Always rule on IPv4 & IPv6 firewalls")
     confirm("Block outbound QUIC (UDP:443) network-wide on main router?")
+    ensure_quic(c, "customServices.html", "button.add.customServices.customServices.-1",
+                "button.config.customServices.customServices.-1", [
+                    ("Protocol", "17"), ("PortType", "1"), ("DestinationPortStart", "443"),
+                    ("DestinationPortEnd", "443"), ("MultiPort", ""),
+                ], "QUIC_UDP443 UDP 443-443")
+    rule = [
+        ("Action", "DROP"), ("ScheduleName", "No Schedule"),
+        ("SourceAddressType", "0"), ("DestinationAddressType", "0"),
+    ]
+    expected = "QUIC_UDP443 Block Always No Schedule ANY ANY"
+    ensure_quic(c, "firewallRules.html", "button.add.firewallRules.firewallRules.-1",
+                "button.config.firewallRules.firewallRules.-1", [("Status", "1"), *rule],
+                "Enabled " + expected)
+    ensure_quic(c, "firewallRulesIPv6.html", "button.add.firewallRules6.firewallRulesIPv6.-1",
+                "button.config.firewallRulesIPv6.firewallRulesIPv6.-1", [("Direction", "Outbound"), *rule],
+                "Enabled Outbound " + expected)
+    print("Run verify after firewall reload to check connectivity separately.")
 
-    cs_pg = c.get("customServices.html")
-    if "QUIC_UDP443" not in cs_pg:
-        modal = c.post([
-            ("thispage", "customServices.html"),
-            ("button.add.customServices.customServices.-1", "add"),
-        ])
-        r1 = c.post([
-            ("thispage", "customServices.html"),
-            ("token", c.token(modal)),
-            ("ServiceName", "QUIC_UDP443"),
-            ("Protocol", "17"),
-            ("PortType", "1"),
-            ("DestinationPortStart", "443"),
-            ("DestinationPortEnd", "443"),
-            ("MultiPort", ""),
-            ("button.config.customServices.customServices.-1", "Save"),
-        ])
-        print("  CustomService QUIC_UDP443:", c.msgs(r1))
-    else:
-        print("  CustomService QUIC_UDP443: already present")
 
-    fw_pg = c.get("firewallRules.html")
-    if "QUIC_UDP443" not in fw_pg:
-        fw_modal = c.post([
-            ("thispage", "firewallRules.html"),
-            ("button.add.firewallRules.firewallRules.-1", "add"),
-        ])
-        # Omit disabled SourceAddressStart/End & DestinationAddressStart/End when type=0 (Any).
-        r2 = c.post([
-            ("thispage", "firewallRules.html"),
-            ("token", c.token(fw_modal)),
-            ("Status", "1"),
-            ("ServiceName", "QUIC_UDP443"),
-            ("Action", "DROP"),
-            ("ScheduleName", "No Schedule"),
-            ("SourceAddressType", "0"),
-            ("DestinationAddressType", "0"),
-            ("button.config.firewallRules.firewallRules.-1", "Save"),
-        ])
-        print("  IPv4 FirewallRule QUIC_UDP443 DROP:", c.msgs(r2))
-    else:
-        print("  IPv4 FirewallRule QUIC_UDP443: already present")
-
-    fw6_pg = c.get("firewallRulesIPv6.html")
-    if "QUIC_UDP443" not in fw6_pg:
-        fw6_modal = c.post([
-            ("thispage", "firewallRulesIPv6.html"),
-            ("button.add.firewallRules6.firewallRulesIPv6.-1", "add"),
-        ])
-        r3 = c.post([
-            ("thispage", "firewallRulesIPv6.html"),
-            ("token", c.token(fw6_modal)),
-            ("Direction", "Outbound"),
-            ("ServiceName", "QUIC_UDP443"),
-            ("Action", "DROP"),
-            ("ScheduleName", "No Schedule"),
-            ("SourceAddressType", "0"),
-            ("DestinationAddressType", "0"),
-            ("button.config.firewallRulesIPv6.firewallRulesIPv6.-1", "Save"),
-        ])
-        print("  IPv6 FirewallRule QUIC_UDP443 Outbound DROP:", c.msgs(r3))
-    else:
-        print("  IPv6 FirewallRule QUIC_UDP443: already present")
-
-    print("  Waiting 5s for iptables reload, probing IPv4 & IPv6 UDP:443...")
-    time.sleep(5)
-    print(f"  Live IPv4 UDP:443 probe: {probe_quic('1.1.1.1', socket.AF_INET)} (JCOW404 can take up to ~15s to apply)")
-    print(f"  Live IPv6 UDP:443 probe: {probe_quic('2606:4700:4700::1111', socket.AF_INET6)}")
+def ip_mode(html):
+    for field in re.findall(r'<input\b[^>]+>', html, re.I):
+        if 'name="IPv6Enable"' in field and re.search(r'\bchecked\b', field, re.I):
+            return val_of(field, "IPv6Enable")
+    die("Cannot read IPv6Enable on ipMode.html. Check the router session.")
 
 
 def cmd_set_ipv4_only(c):
     h = c.get("ipMode.html")
-    if re.search(r'CHECKED[^>]*value="0"|value="0"[^>]*CHECKED', h, re.I):
-        print("IP Mode is already IPv4-only (IPv6Enable=0).")
-        print("NOTE: If `ndp -pn` still shows a global 2405: prefix, power-cycle the main router once so radvd stops.")
+    if ip_mode(h) == "0":
+        print("IPv4-only mode is already saved.")
         return
-    print("PLAN set-ipv4-only: set IPv6Enable=0 on ipMode.html (stops Jio IPv6 GGC routing & neutralizes dumb AP RAs)")
+    print("On JCOW404 this can hide IPv6 firewall controls while IPv6 advertisements continue.")
     confirm("Switch main router to IPv4-only mode?")
-    r = c.post([
-        ("thispage", "ipMode.html"),
-        ("token", c.token(h)),
-        ("IPv6Enable", "0"),
-        ("button.config.ipMode.ipMode.-1", "Save"),
+    saved = c.save("ipMode.html", h, [
+        ("IPv6Enable", "0"), ("button.config.ipMode.ipMode.-1", "Save"),
     ])
-    print("  IP Mode Result:", c.msgs(r) or ["submitted"])
-    print("  IMPORTANT: Power-cycle / reboot the main router once so radvd stops advertising the old IPv6 prefix.")
+    if ip_mode(saved) != "0":
+        die("Router did not retain IPv4-only mode.")
+    print("IPv4-only mode saved. Check router advertisements on a dual-stack client.")
 
 
 def cmd_verify():
-    print("== Host-Side Network Verification ==")
+    print("== Ping checks ==")
     ping_cmd = ["ping", "-c", "5", "-i", "0.2", HOST]
     p1 = subprocess.run(ping_cmd, capture_output=True, text=True)
     for l in p1.stdout.splitlines()[-2:]:
@@ -551,23 +525,6 @@ def cmd_verify():
     p2 = subprocess.run(["ping", "-c", "5", "-i", "0.2", "1.1.1.1"], capture_output=True, text=True)
     for l in p2.stdout.splitlines()[-2:]:
         print(f"  Internet (1.1.1.1): {l}")
-    print(f"  Outbound QUIC IPv4 (UDP:443): {probe_quic('1.1.1.1', socket.AF_INET)}")
-    print(f"  Outbound QUIC IPv6 (UDP:443): {probe_quic('2606:4700:4700::1111', socket.AF_INET6)}")
-
-    if platform.system() == "Darwin":
-        ndp_r = subprocess.run(["ndp", "-rn"], capture_output=True, text=True)
-        en_r = [l.strip() for l in ndp_r.stdout.splitlines() if "if=en" in l]
-        print(f"  IPv6 default routers on en* ({len(en_r)}):")
-        for l in en_r:
-            print(f"    {l}")
-        ndp_p = subprocess.run(["ndp", "-pn"], capture_output=True, text=True)
-        pfx = [l.strip() for l in ndp_p.stdout.splitlines() if re.match(r"^[23][0-9a-f]{3}:", l.strip(), re.I)]
-        if pfx:
-            print(f"  Global IPv6 prefixes on LAN: {', '.join(pfx)}")
-            print("    NOTE: Reboot main router if IPv4-only was already saved so radvd stops advertising this prefix.")
-        else:
-            print("  Global IPv6 prefixes on LAN: none (clean IPv4-only LAN)")
-
     if PASS:
         print()
         c = CentrumClient()

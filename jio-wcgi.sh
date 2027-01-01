@@ -26,6 +26,7 @@ JIO_FORCE="${JIO_FORCE:-0}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="${JIO_OUT:-$ROOT/out/$STAMP}"
+umask 077
 mkdir -p "$OUT"
 
 # logs go to stderr + run.log — never stdout (stdout is for JSON)
@@ -102,81 +103,50 @@ rpc() {
   params="$(json_params "${2-}")"
   ensure_url
 
-  local req_file res_file http_file
-  req_file="$OUT/req-${method}-$$.json"
-  res_file="$OUT/res-${method}-$$.json"
-  http_file="$OUT/res-${method}-$$.http"
-
   JIO_URL="$URL" JIO_TOKEN="$JIO_TOKEN" JIO_INSECURE="$JIO_INSECURE" \
-  python3 - "$method" "$params" "$req_file" "$res_file" "$http_file" <<'PY'
+  JIO_USER="$JIO_USER" JIO_PASS="$JIO_PASS" JIO_PARAMS="$params" \
+  python3 - "$method" <<'PY'
 import json, os, subprocess, sys
 
-method, params_s, req_file, res_file, http_file = sys.argv[1:6]
-try:
-    params = json.loads(params_s)
-except Exception as e:
-    print(f"BAD PARAMS JSON: {e}: {params_s!r}", file=sys.stderr)
-    sys.exit(2)
+method = sys.argv[1]
+token = os.environ.pop("JIO_TOKEN")
+password = os.environ.pop("JIO_PASS")
+params = json.loads(os.environ.pop("JIO_PARAMS"))
+if method == "login":
+    params = {"username": os.environ["JIO_USER"], "password": password}
+elif method == "postLogin" or (method == "setLanIpv4Configuration" and params.get("authHeader")):
+    params["authHeader"] = "Bearer " + token
 
-body = {
-    "jsonrpc": "2.0",
-    "method": method,
-    "params": params,
-    "id": "1",
-}
-open(req_file, "w").write(json.dumps(body))
-
-url = os.environ["JIO_URL"]
-token = os.environ.get("JIO_TOKEN") or ""
-insecure = os.environ.get("JIO_INSECURE", "1") == "1"
-
-cmd = ["curl", "-g", "-sS", "--connect-timeout", "5", "--max-time", "60",
-       "-o", res_file, "-w", "%{http_code}",
-       "-X", "POST", url,
-       "-H", "Content-Type: application/json",
-       "-H", "Accept: application/json, text/plain, */*",
-       "-H", "Cache-Control: no-cache",
-       "--data-binary", f"@{req_file}"]
-if insecure:
-    cmd.insert(1, "-k")
+body = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": "1"})
+config = "data-binary = " + json.dumps(body) + "\n"
 if token:
-    cmd.extend(["-H", f"Authorization: Bearer {token}"])
-
-p = subprocess.run(cmd, capture_output=True, text=True)
-open(http_file, "w").write(p.stdout.strip() or "000")
-if p.returncode != 0 and not p.stdout.strip():
-    err = (p.stderr or "").strip()
-    open(res_file, "w").write(json.dumps({
-        "status": "CURL_ERROR",
-        "message": err,
-        "returncode": p.returncode,
-    }))
-    print(open(res_file).read())
-    sys.exit(0)
-
-raw = open(res_file, "rb").read()
-http = (p.stdout or "").strip() or "000"
+    config += "header = " + json.dumps("Authorization: Bearer " + token) + "\n"
+cmd = ["curl", "-q", "-g", "-sS", "--connect-timeout", "5", "--max-time", "60",
+       "-w", "\\n%{http_code}", "-H", "Content-Type: application/json",
+       "-H", "Accept: application/json, text/plain, */*", "-H", "Cache-Control: no-cache",
+       "--config", "-", os.environ["JIO_URL"]]
+if os.environ["JIO_INSECURE"] == "1":
+    cmd.insert(2, "-k")
+p = subprocess.run(cmd, input=config, capture_output=True, text=True, errors="replace")
+raw, _, http = p.stdout.rpartition("\n")
 try:
-    text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
-        data = {"status": "EMPTY", "message": f"HTTP {http} empty body"}
-    else:
-        data = json.loads(text)
-except Exception as e:
-    data = {
-        "status": "NON_JSON",
-        "message": f"HTTP {http}: {e}",
-        "raw": raw[:500].decode("utf-8", errors="replace"),
-    }
-    open(res_file, "w").write(json.dumps(data, indent=2))
-
-# unwrap jsonrpc result if present
-if isinstance(data, dict) and "result" in data and isinstance(data["result"], dict):
+    data = json.loads(raw)
+except ValueError:
+    data = {"status": "NON_JSON" if raw else "EMPTY", "message": f"HTTP {http or '000'}"}
+if p.returncode:
+    data = {"status": "CURL_ERROR", "returncode": p.returncode}
+if isinstance(data, dict) and isinstance(data.get("result"), dict):
     data = data["result"]
-
-open(res_file, "w").write(json.dumps(data, indent=2, ensure_ascii=False))
-# also stable named copy
-print(json.dumps(data, ensure_ascii=False))
+if method == "login":
+    session = (data.get("results") or {}).get("token") if http == "200" else None
+    if not session:
+        sys.exit("Login failed. Check JIO_PASS and the router lockout timer.")
+    print(session)
+elif method != "postLogin":
+    print(json.dumps(data, ensure_ascii=False))
+    status = data.get("status") if isinstance(data, dict) else None
+    if http != "200" or status != "OK":
+        sys.exit(f"{method} failed (HTTP {http or '000'}, status {status}).")
 PY
 }
 
@@ -185,55 +155,27 @@ rpc_save() {
   local params
   params="$(json_params "${2-}")"
   local dest="$3"
-  local data
-  data="$(rpc "$method" "$params")"
+  local data rc=0
+  data="$(rpc "$method" "$params")" || rc=$?
   printf '%s\n' "$data" > "$dest"
-  # pretty already from python; keep a named copy
-  cp "$dest" "$OUT/${method}.json" 2>/dev/null || true
+  if [[ "$dest" != "$OUT/${method}.json" ]]; then
+    cp "$dest" "$OUT/${method}.json"
+  fi
   printf '%s\n' "$data"
-}
-
-status_of() {
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$1" 2>/dev/null || true
-}
-
-token_of() {
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("results") or {}).get("token") or ""))' "$1" 2>/dev/null || true
+  return "$rc"
 }
 
 login() {
+  ensure_url
   if [[ -n "$JIO_TOKEN" ]]; then
-    log "Using existing JIO_TOKEN (len=${#JIO_TOKEN})"
-    printf '%s' "$JIO_TOKEN" > "$OUT/token.txt"
-    ensure_url
-    return 0
+    log "Using existing JIO_TOKEN"
+    return
   fi
   [[ -n "$JIO_PASS" ]] || die "Set JIO_PASS"
-
-  ensure_url
-  log "URL=$URL"
-  log "preLogin..."
-  rpc_save preLogin '{}' "$OUT/preLogin.json" >/dev/null || true
-
-  log "login as ${JIO_USER}@${URL}..."
-  local login_params
-  login_params="$(python3 -c 'import json,sys; print(json.dumps({"username":sys.argv[1],"password":sys.argv[2]}))' "$JIO_USER" "$JIO_PASS")"
-  rpc_save login "$login_params" "$OUT/login.json" >/dev/null
-
-  JIO_TOKEN="$(token_of "$OUT/login.json")"
-  if [[ -z "$JIO_TOKEN" ]]; then
-    log "Login failed. login.json:"
-    cat "$OUT/login.json" >&2 || true
-    log "Request was:"
-    ls -t "$OUT"/req-login-*.json 2>/dev/null | head -1 | xargs cat >&2 || true
-    die "no token — see $OUT/login.json and doctor"
-  fi
-  printf '%s' "$JIO_TOKEN" > "$OUT/token.txt"
-  log "Login OK (token len=${#JIO_TOKEN})"
-
-  local pl
-  pl="$(python3 -c 'import json,sys; print(json.dumps({"authHeader":"Bearer "+sys.argv[1]}))' "$JIO_TOKEN")"
-  rpc_save postLogin "$pl" "$OUT/postLogin.json" >/dev/null || true
+  rpc preLogin '{}' >/dev/null
+  JIO_TOKEN="$(rpc login '{}')" || die "AP login failed"
+  rpc postLogin '{}' >/dev/null
+  log "Login OK"
 }
 
 summarize_file() {
@@ -660,7 +602,7 @@ print(json.dumps(out))
 PY
 )"
 
-  log "setLanIpv4Configuration $lan_params"
+  log "setLanIpv4Configuration"
   rpc_save setLanIpv4Configuration "$lan_params" "$OUT/apply-setLanIpv4Configuration.json" >/dev/null
   cat "$OUT/apply-setLanIpv4Configuration.json" >&2
 
@@ -682,6 +624,8 @@ print("dhcpMode:", lan.get("dhcpMode"))
 print("ipv4Address:", lan.get("ipv4Address"))
 print("lanStatus.dhcpStatus:", st.get("dhcpStatus"))
 print("lanStatus.ipv4Address:", st.get("ipv4Address"))
+if lan.get("dhcpMode") != "1" or st.get("dhcpStatus") is not False:
+    sys.exit("AP DHCP disable failed readback.")
 PY
   } | tee "$OUT/DISABLE_DHCP.txt" >&2
 
@@ -729,7 +673,7 @@ PY
 
   local lan_params
   lan_params="$(
-    JIO_TOKEN="$JIO_TOKEN" python3 - "$OUT/getLanIpv4Configuration.json" "$new_ip" <<'PY'
+    python3 - "$OUT/getLanIpv4Configuration.json" "$new_ip" <<'PY'
 import json,sys,os
 lr=(json.load(open(sys.argv[1])).get("results") or {})
 out=dict(lr)
@@ -737,9 +681,7 @@ out["ipv4Address"]=sys.argv[2]
 out["subnetMask"]=os.environ.get("JIO_LAN_MASK") or lr.get("subnetMask")
 out["dhcpMode"]="1"
 # UI adds Bearer when IP changes
-tok=os.environ.get("JIO_TOKEN") or ""
-if tok:
-  out["authHeader"]="Bearer "+tok
+out["authHeader"]=True
 for k,v in list(out.items()):
   if v is None:
     del out[k]
@@ -747,9 +689,9 @@ print(json.dumps(out))
 PY
   )"
 
-  log "setLanIpv4Configuration $lan_params"
-  # may succeed then drop the TCP session as interface renumbers
-  rpc_save setLanIpv4Configuration "$lan_params" "$OUT/apply-setLanIp.json" >/dev/null || true
+  log "setLanIpv4Configuration"
+  rpc_save setLanIpv4Configuration "$lan_params" "$OUT/apply-setLanIp.json" >/dev/null ||
+    die "IP change unconfirmed. Check both $JIO_HOST and $new_ip before retrying."
   cat "$OUT/apply-setLanIp.json" >&2 || true
 
   {
@@ -761,6 +703,29 @@ PY
 
   log "If status was OK, switch to: export JIO_HOST=$new_ip"
   log "Wrote $OUT/SET_LAN_IP.txt"
+}
+
+check_radio() {
+  python3 - "$1" "$2" "${3:-}" <<'PY'
+import json, sys
+band, path, requested = sys.argv[1:]
+with open(path) as f:
+    radio = json.load(f).get("results") or {}
+channel = str(radio.get("channel", ""))
+current = str(radio.get("currentChannel", ""))
+auto = radio.get("autoChannelStatus")
+if auto is True or current.lower().startswith("auto") or channel == "0":
+    print(f"WARNING: {band} GHz remains on Auto ({current}). The channel can change.")
+if band == "5" and channel.isdigit() and 52 <= int(channel) <= 144:
+    print("WARNING: 5 GHz uses a DFS channel.")
+if requested:
+    expected = json.loads(requested)
+    mismatches = [key for key, value in expected.items() if radio.get(key) != value]
+    if not expected["autoChannelStatus"] and current != expected["channel"]:
+        mismatches.append("currentChannel")
+    if mismatches:
+        sys.exit(f"{band} GHz readback differs for {', '.join(mismatches)}. Check radio-status before retrying.")
+PY
 }
 
 radio_status() {
@@ -787,12 +752,6 @@ aps = R("getAccessPoints.json")
 print("== 5 GHz Radio ==")
 for k in ("mode", "wirelessMode", "channel", "currentChannel", "autoChannelStatus", "channelSpacing", "maximumTransmitPower"):
     print(f"  {k}: {r5.get(k)}")
-ch5 = str(r5.get("channel") or "")
-if ch5 == "0" or r5.get("currentChannel") == "Auto":
-    print("  WARNING: 5 GHz channel is Auto (may pick DFS Ch 100 or collide with main router). Recommend Ch 149 (or 36).")
-elif ch5.isdigit() and 52 <= int(ch5) <= 144:
-    print(f"  WARNING: 5 GHz channel {ch5} is DFS; recommend non-DFS Ch 36-48 or 149-165.")
-
 print("\n== 2.4 GHz Radio ==")
 for k in ("mode", "wirelessMode", "channel", "currentChannel", "autoChannelStatus", "channelSpacing", "maximumTransmitPower"):
     print(f"  {k}: {r24.get(k)}")
@@ -802,6 +761,17 @@ if isinstance(aps, list):
     print("\n== Access Points ==")
     for ap in aps:
         print(f"  {ap.get('apName')}: ssid={ap.get('ssid')!r} status={ap.get('status')} security={ap.get('security')} wps={ap.get('wpsStatus')}")
+PY
+  check_radio 5 "$OUT/getBasic5RadioParams.json" | tee -a "$OUT/RADIO_STATUS.txt" >&2
+  check_radio 2.4 "$OUT/getBasic24RadioParams.json" | tee -a "$OUT/RADIO_STATUS.txt" >&2
+}
+
+radio_params() {
+  python3 - "$@" <<'PY'
+import json, sys
+mode, spacing, channel, power = sys.argv[1:]
+print(json.dumps({"wirelessMode": mode, "channelSpacing": spacing, "channel": channel,
+                  "maximumTransmitPower": power, "autoChannelStatus": channel == "0"}))
 PY
 }
 
@@ -856,14 +826,14 @@ PY
   fi
 
   local p5
-  p5="$(python3 -c 'import json,sys; print(json.dumps({"wirelessMode":sys.argv[1],"channelSpacing":sys.argv[2],"channel":sys.argv[3],"maximumTransmitPower":sys.argv[4]}))' "$mode5" "$sp5" "$ch5" "$pwr5")"
+  p5="$(radio_params "$mode5" "$sp5" "$ch5" "$pwr5")"
   log "setBasic5RadioParams $p5"
   rpc_save setBasic5RadioParams "$p5" "$OUT/apply-setBasic5RadioParams.json" >/dev/null
   cat "$OUT/apply-setBasic5RadioParams.json" >&2
 
   if [[ -n "$ch24" ]]; then
     local p24
-    p24="$(python3 -c 'import json,sys; print(json.dumps({"wirelessMode":sys.argv[1],"channelSpacing":sys.argv[2],"channel":sys.argv[3],"maximumTransmitPower":sys.argv[4]}))' "$mode24" "$sp24" "$ch24" "$pwr24")"
+    p24="$(radio_params "$mode24" "$sp24" "$ch24" "$pwr24")"
     log "setBasic24RadioParams $p24"
     rpc_save setBasic24RadioParams "$p24" "$OUT/apply-setBasic24RadioParams.json" >/dev/null
     cat "$OUT/apply-setBasic24RadioParams.json" >&2
@@ -871,8 +841,16 @@ PY
 
   log "Waiting 12s for radio to settle..."
   sleep 12
-  rpc_save getBasic5RadioParams '{}' "$OUT/getBasic5RadioParams-after.json" >/dev/null || true
-  cat "$OUT/getBasic5RadioParams-after.json" >&2
+  rpc_save getBasic5RadioParams '{}' "$OUT/getBasic5RadioParams-after.json" >/dev/null
+  if [[ -n "$ch24" ]]; then
+    rpc_save getBasic24RadioParams '{}' "$OUT/getBasic24RadioParams-after.json" >/dev/null
+  fi
+  local failed=0
+  check_radio 5 "$OUT/getBasic5RadioParams-after.json" "$p5" >&2 || failed=1
+  if [[ -n "$ch24" ]]; then
+    check_radio 2.4 "$OUT/getBasic24RadioParams-after.json" "$p24" >&2 || failed=1
+  fi
+  return "$failed"
 }
 
 disable_mld() {
@@ -888,74 +866,14 @@ disable_mld() {
 verify() {
   local report="$OUT/VERIFY.txt"
   : > "$report"
-  ensure_url
-
-  python3 - "$JIO_HOST" "$URL" <<'PY' | tee -a "$report" >&2
-import json, platform, re, socket, subprocess, sys
-
-host, url = sys.argv[1], sys.argv[2]
-print("== Host / Network Checks ==")
-if platform.system() == "Darwin":
-    r4 = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True)
-    gw4 = ""
-    for line in r4.stdout.splitlines():
-        if "gateway:" in line:
-            gw4 = line.split("gateway:", 1)[1].strip()
-    print(f"IPv4 default gateway: {gw4 or 'unknown'}")
-    if gw4 and gw4 == host:
-        print("  WARNING: Default gateway points to Jio AP instead of main router!")
-
-    r6 = subprocess.run(["route", "-n", "get", "-inet6", "default"], capture_output=True, text=True)
-    gw6 = ""
-    for line in r6.stdout.splitlines():
-        if "gateway:" in line:
-            gw6 = line.split("gateway:", 1)[1].strip()
-    print(f"IPv6 default gateway: {gw6 or 'none'}")
-
-    ndp = subprocess.run(["ndp", "-rn"], capture_output=True, text=True)
-    en_routers = [l.strip() for l in ndp.stdout.splitlines() if "if=en" in l]
-    print(f"IPv6 RA default routers ({len(en_routers)}):")
-    for l in en_routers:
-        print(f"  {l}")
-
-    ndp_p = subprocess.run(["ndp", "-pn"], capture_output=True, text=True)
-    global_pfx = [l.strip() for l in ndp_p.stdout.splitlines() if re.match(r"^[23][0-9a-f]{3}:", l.strip(), re.I)]
-    if global_pfx:
-        print(f"Global IPv6 prefixes on LAN ({len(global_pfx)}): {', '.join(global_pfx)}")
-        if len(en_routers) > 1:
-            print("  WARNING: Global IPv6 prefix active alongside multiple pref=high RAs (dumb JIDU6111 AP cannot stop RAs).")
-            print("           Disable IPv6 on main router (./jio-centrum.sh set-ipv4-only + reboot) so LAN clients use IPv4 cleanly.")
-    else:
-        print("Global IPv6 prefixes on LAN: none (clean IPv4-only LAN; any link-local AP RA is inert)")
-
-# Probe outbound QUIC UDP:443 (1200B RFC 9000 grease version probe to Cloudflare 1.1.1.1)
-pkt = bytearray(1200)
-pkt[0] = 0xc0
-pkt[1:5] = b"\x0a\x0a\x0a\x0a"
-pkt[5] = 8
-pkt[6:14] = b"\x01" * 8
-pkt[14] = 8
-pkt[15:23] = b"\x11" * 8
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(1.2)
-try:
-    s.sendto(pkt, ("1.1.1.1", 443))
-    s.recvfrom(2048)
-    print("Outbound QUIC (UDP:443): OPEN (consider ./jio-centrum.sh block-quic if Jio QUIC stalls YouTube)")
-except socket.timeout:
-    print("Outbound QUIC (UDP:443): BLOCKED (clients cleanly fall back to TCP:443)")
-except Exception as e:
-    print(f"Outbound QUIC (UDP:443): probe skipped ({e})")
-finally:
-    s.close()
-PY
+  python3 "$ROOT/host_check.py" "$JIO_HOST" | tee -a "$report" >&2
 
   if [[ -n "$JIO_PASS" || -n "$JIO_TOKEN" ]]; then
     login
     rpc_save getLanStatus '{}' "$OUT/verify-getLanStatus.json" >/dev/null
     rpc_save getWanStatus '{}' "$OUT/verify-getWanStatus.json" >/dev/null
     rpc_save getBasic5RadioParams '{}' "$OUT/verify-getBasic5RadioParams.json" >/dev/null
-    rpc_save getBasic24RadioParams '{}' "$OUT/verify-getBasic24RadioParams.json" >/dev/null || true
+    rpc_save getBasic24RadioParams '{}' "$OUT/verify-getBasic24RadioParams.json" >/dev/null
     rpc_save getMldProxyConfiguration '{}' "$OUT/verify-getMldProxyConfiguration.json" >/dev/null || true
     python3 - "$OUT" "$JIO_HOST" <<'PY' | tee -a "$report" >&2
 import json, os, platform, re, subprocess, sys
@@ -983,12 +901,9 @@ if mld:
     print("MLD proxy:", mld.get("mldStatus"))
 
 if lan.get("dhcpStatus") is not False:
-    print("  FAIL: Jio DHCP is still enabled!")
+    sys.exit("FAIL: Cannot confirm AP DHCP is disabled.")
 if wan.get("wan4State") or wan.get("wan6State"):
     print("  WARNING: Jio WAN appears connected; leave WAN port empty and uplink on LAN!")
-ch5 = str(r5.get("channel") or "")
-if ch5 == "0" or (ch5.isdigit() and 52 <= int(ch5) <= 144):
-    print("  WARNING: 5 GHz is Auto or DFS; set non-DFS channel e.g. JIO_WIFI_5G_CHANNEL=149 ./jio-wcgi.sh set-wifi-channel")
 if r24 and r24.get("channelSpacing") == "40MHz":
     print("  WARNING: 2.4 GHz width is 40MHz (causes co-channel splatter); recommend JIO_WIFI_24G_CHANNEL=6 JIO_WIFI_24G_SPACING=20MHz")
 if mld and mld.get("mldStatus") is True:
@@ -1000,10 +915,12 @@ if platform.system() == "Darwin" and re.match(r"^\d+\.\d+\.\d+\.\d+$", host) and
     if m:
         seen = ":".join(p.zfill(2) for p in m.group(1).lower().split(":"))
         if seen != ap_mac:
-            print(f"  FAIL: ARP collision on {host}! ARP MAC={seen} != Jio AP MAC={ap_mac}")
+            sys.exit(f"FAIL: ARP collision on {host}! ARP MAC={seen} != Jio AP MAC={ap_mac}")
         else:
             print(f"  ARP OK: {host} -> {seen}")
 PY
+    check_radio 5 "$OUT/verify-getBasic5RadioParams.json" | tee -a "$report" >&2
+    check_radio 2.4 "$OUT/verify-getBasic24RadioParams.json" | tee -a "$report" >&2
   else
     log "Set JIO_PASS (or JIO_TOKEN) to also verify AP RPC state (DHCP off, radio channel, ARP MAC match)."
   fi
@@ -1012,6 +929,7 @@ PY
 
 call_named() {
   local method="$1"
+  case "$method" in login|postLogin) die "Use JIO_PASS or JIO_TOKEN for authentication" ;; esac
   local params
   params="$(json_params "${2-}")"
   login
