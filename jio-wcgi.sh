@@ -144,6 +144,9 @@ if method == "login":
     print(session)
 elif method != "postLogin":
     print(json.dumps(data, ensure_ascii=False))
+    status = data.get("status") if isinstance(data, dict) else None
+    if http != "200" or status != "OK":
+        sys.exit(f"{method} failed (HTTP {http or '000'}, status {status}).")
 PY
 }
 
@@ -152,12 +155,14 @@ rpc_save() {
   local params
   params="$(json_params "${2-}")"
   local dest="$3"
-  local data
-  data="$(rpc "$method" "$params")"
+  local data rc=0
+  data="$(rpc "$method" "$params")" || rc=$?
   printf '%s\n' "$data" > "$dest"
-  # pretty already from python; keep a named copy
-  cp "$dest" "$OUT/${method}.json" 2>/dev/null || true
+  if [[ "$dest" != "$OUT/${method}.json" ]]; then
+    cp "$dest" "$OUT/${method}.json"
+  fi
   printf '%s\n' "$data"
+  return "$rc"
 }
 
 login() {
@@ -619,6 +624,8 @@ print("dhcpMode:", lan.get("dhcpMode"))
 print("ipv4Address:", lan.get("ipv4Address"))
 print("lanStatus.dhcpStatus:", st.get("dhcpStatus"))
 print("lanStatus.ipv4Address:", st.get("ipv4Address"))
+if lan.get("dhcpMode") != "1" or st.get("dhcpStatus") is not False:
+    sys.exit("AP DHCP disable failed readback.")
 PY
   } | tee "$OUT/DISABLE_DHCP.txt" >&2
 
@@ -683,8 +690,8 @@ PY
   )"
 
   log "setLanIpv4Configuration"
-  # may succeed then drop the TCP session as interface renumbers
-  rpc_save setLanIpv4Configuration "$lan_params" "$OUT/apply-setLanIp.json" >/dev/null || true
+  rpc_save setLanIpv4Configuration "$lan_params" "$OUT/apply-setLanIp.json" >/dev/null ||
+    die "IP change unconfirmed. Check both $JIO_HOST and $new_ip before retrying."
   cat "$OUT/apply-setLanIp.json" >&2 || true
 
   {
@@ -696,6 +703,29 @@ PY
 
   log "If status was OK, switch to: export JIO_HOST=$new_ip"
   log "Wrote $OUT/SET_LAN_IP.txt"
+}
+
+check_radio() {
+  python3 - "$1" "$2" "${3:-}" <<'PY'
+import json, sys
+band, path, requested = sys.argv[1:]
+with open(path) as f:
+    radio = json.load(f).get("results") or {}
+channel = str(radio.get("channel", ""))
+current = str(radio.get("currentChannel", ""))
+auto = radio.get("autoChannelStatus")
+if auto is True or current.lower().startswith("auto") or channel == "0":
+    print(f"WARNING: {band} GHz remains on Auto ({current}). The channel can change.")
+if band == "5" and channel.isdigit() and 52 <= int(channel) <= 144:
+    print("WARNING: 5 GHz uses a DFS channel.")
+if requested:
+    expected = json.loads(requested)
+    mismatches = [key for key, value in expected.items() if radio.get(key) != value]
+    if not expected["autoChannelStatus"] and current != expected["channel"]:
+        mismatches.append("currentChannel")
+    if mismatches:
+        sys.exit(f"{band} GHz readback differs for {', '.join(mismatches)}. Check radio-status before retrying.")
+PY
 }
 
 radio_status() {
@@ -722,12 +752,6 @@ aps = R("getAccessPoints.json")
 print("== 5 GHz Radio ==")
 for k in ("mode", "wirelessMode", "channel", "currentChannel", "autoChannelStatus", "channelSpacing", "maximumTransmitPower"):
     print(f"  {k}: {r5.get(k)}")
-ch5 = str(r5.get("channel") or "")
-if ch5 == "0" or r5.get("currentChannel") == "Auto":
-    print("  WARNING: 5 GHz channel is Auto (may pick DFS Ch 100 or collide with main router). Recommend Ch 149 (or 36).")
-elif ch5.isdigit() and 52 <= int(ch5) <= 144:
-    print(f"  WARNING: 5 GHz channel {ch5} is DFS; recommend non-DFS Ch 36-48 or 149-165.")
-
 print("\n== 2.4 GHz Radio ==")
 for k in ("mode", "wirelessMode", "channel", "currentChannel", "autoChannelStatus", "channelSpacing", "maximumTransmitPower"):
     print(f"  {k}: {r24.get(k)}")
@@ -737,6 +761,17 @@ if isinstance(aps, list):
     print("\n== Access Points ==")
     for ap in aps:
         print(f"  {ap.get('apName')}: ssid={ap.get('ssid')!r} status={ap.get('status')} security={ap.get('security')} wps={ap.get('wpsStatus')}")
+PY
+  check_radio 5 "$OUT/getBasic5RadioParams.json" | tee -a "$OUT/RADIO_STATUS.txt" >&2
+  check_radio 2.4 "$OUT/getBasic24RadioParams.json" | tee -a "$OUT/RADIO_STATUS.txt" >&2
+}
+
+radio_params() {
+  python3 - "$@" <<'PY'
+import json, sys
+mode, spacing, channel, power = sys.argv[1:]
+print(json.dumps({"wirelessMode": mode, "channelSpacing": spacing, "channel": channel,
+                  "maximumTransmitPower": power, "autoChannelStatus": channel == "0"}))
 PY
 }
 
@@ -791,14 +826,14 @@ PY
   fi
 
   local p5
-  p5="$(python3 -c 'import json,sys; print(json.dumps({"wirelessMode":sys.argv[1],"channelSpacing":sys.argv[2],"channel":sys.argv[3],"maximumTransmitPower":sys.argv[4]}))' "$mode5" "$sp5" "$ch5" "$pwr5")"
+  p5="$(radio_params "$mode5" "$sp5" "$ch5" "$pwr5")"
   log "setBasic5RadioParams $p5"
   rpc_save setBasic5RadioParams "$p5" "$OUT/apply-setBasic5RadioParams.json" >/dev/null
   cat "$OUT/apply-setBasic5RadioParams.json" >&2
 
   if [[ -n "$ch24" ]]; then
     local p24
-    p24="$(python3 -c 'import json,sys; print(json.dumps({"wirelessMode":sys.argv[1],"channelSpacing":sys.argv[2],"channel":sys.argv[3],"maximumTransmitPower":sys.argv[4]}))' "$mode24" "$sp24" "$ch24" "$pwr24")"
+    p24="$(radio_params "$mode24" "$sp24" "$ch24" "$pwr24")"
     log "setBasic24RadioParams $p24"
     rpc_save setBasic24RadioParams "$p24" "$OUT/apply-setBasic24RadioParams.json" >/dev/null
     cat "$OUT/apply-setBasic24RadioParams.json" >&2
@@ -806,8 +841,16 @@ PY
 
   log "Waiting 12s for radio to settle..."
   sleep 12
-  rpc_save getBasic5RadioParams '{}' "$OUT/getBasic5RadioParams-after.json" >/dev/null || true
-  cat "$OUT/getBasic5RadioParams-after.json" >&2
+  rpc_save getBasic5RadioParams '{}' "$OUT/getBasic5RadioParams-after.json" >/dev/null
+  if [[ -n "$ch24" ]]; then
+    rpc_save getBasic24RadioParams '{}' "$OUT/getBasic24RadioParams-after.json" >/dev/null
+  fi
+  local failed=0
+  check_radio 5 "$OUT/getBasic5RadioParams-after.json" "$p5" >&2 || failed=1
+  if [[ -n "$ch24" ]]; then
+    check_radio 2.4 "$OUT/getBasic24RadioParams-after.json" "$p24" >&2 || failed=1
+  fi
+  return "$failed"
 }
 
 disable_mld() {
@@ -890,7 +933,7 @@ PY
     rpc_save getLanStatus '{}' "$OUT/verify-getLanStatus.json" >/dev/null
     rpc_save getWanStatus '{}' "$OUT/verify-getWanStatus.json" >/dev/null
     rpc_save getBasic5RadioParams '{}' "$OUT/verify-getBasic5RadioParams.json" >/dev/null
-    rpc_save getBasic24RadioParams '{}' "$OUT/verify-getBasic24RadioParams.json" >/dev/null || true
+    rpc_save getBasic24RadioParams '{}' "$OUT/verify-getBasic24RadioParams.json" >/dev/null
     rpc_save getMldProxyConfiguration '{}' "$OUT/verify-getMldProxyConfiguration.json" >/dev/null || true
     python3 - "$OUT" "$JIO_HOST" <<'PY' | tee -a "$report" >&2
 import json, os, platform, re, subprocess, sys
@@ -918,12 +961,9 @@ if mld:
     print("MLD proxy:", mld.get("mldStatus"))
 
 if lan.get("dhcpStatus") is not False:
-    print("  FAIL: Jio DHCP is still enabled!")
+    sys.exit("FAIL: Cannot confirm AP DHCP is disabled.")
 if wan.get("wan4State") or wan.get("wan6State"):
     print("  WARNING: Jio WAN appears connected; leave WAN port empty and uplink on LAN!")
-ch5 = str(r5.get("channel") or "")
-if ch5 == "0" or (ch5.isdigit() and 52 <= int(ch5) <= 144):
-    print("  WARNING: 5 GHz is Auto or DFS; set non-DFS channel e.g. JIO_WIFI_5G_CHANNEL=149 ./jio-wcgi.sh set-wifi-channel")
 if r24 and r24.get("channelSpacing") == "40MHz":
     print("  WARNING: 2.4 GHz width is 40MHz (causes co-channel splatter); recommend JIO_WIFI_24G_CHANNEL=6 JIO_WIFI_24G_SPACING=20MHz")
 if mld and mld.get("mldStatus") is True:
@@ -935,10 +975,12 @@ if platform.system() == "Darwin" and re.match(r"^\d+\.\d+\.\d+\.\d+$", host) and
     if m:
         seen = ":".join(p.zfill(2) for p in m.group(1).lower().split(":"))
         if seen != ap_mac:
-            print(f"  FAIL: ARP collision on {host}! ARP MAC={seen} != Jio AP MAC={ap_mac}")
+            sys.exit(f"FAIL: ARP collision on {host}! ARP MAC={seen} != Jio AP MAC={ap_mac}")
         else:
             print(f"  ARP OK: {host} -> {seen}")
 PY
+    check_radio 5 "$OUT/verify-getBasic5RadioParams.json" | tee -a "$report" >&2
+    check_radio 2.4 "$OUT/verify-getBasic24RadioParams.json" | tee -a "$report" >&2
   else
     log "Set JIO_PASS (or JIO_TOKEN) to also verify AP RPC state (DHCP off, radio channel, ARP MAC match)."
   fi

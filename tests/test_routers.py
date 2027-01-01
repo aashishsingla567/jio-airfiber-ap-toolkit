@@ -160,3 +160,38 @@ exec "{shutil.which(exe)}" "$@"
         self.assertEqual([f["thispage"] for f in self.router.forms if "Save" in f.values()], [page])
         self.router.pages[page] = html.replace('SELECTED value="1"', 'SELECTED value="3"')
         self.assertEqual(self.cli("centrum", "set-lan-dhcp").returncode, 0)
+
+    def test_ap_rejects_unsuccessful_write(self):
+        self.router.results["setBasic5RadioParams"] = {"status": "ERROR"}
+        result = self.radio_change()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(req["method"] == "setBasic24RadioParams" for req, _ in self.router.calls))
+
+    def radio_change(self):
+        sleep = self.root / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 0\n")
+        sleep.chmod(0o700)
+        return self.cli("wcgi", "set-wifi-channel", JIO_WIFI_24G_CHANNEL="1")
+
+    def test_ap_channel_readback(self):
+        for band, channel, spacing in [("5", "149", "80MHz"), ("24", "1", "20MHz")]:
+            self.router.results[f"getBasic{band}RadioParams"] = {
+                "status": "OK", "results": {"channel": channel, "currentChannel": channel,
+                "autoChannelStatus": False, "channelSpacing": spacing,
+                "maximumTransmitPower": "100", "wirelessMode": "ax"}}
+        radio = self.router.results["getBasic24RadioParams"]["results"]
+        radio.update(autoChannelStatus=True, currentChannel="Auto - 1")
+        result = self.radio_change()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Auto", result.stderr)
+        radio.update(autoChannelStatus=False, currentChannel="1")
+        result = self.radio_change()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all(req["params"]["autoChannelStatus"] is False
+                            for req, _ in self.router.calls if req["method"].startswith("setBasic")))
+
+    def test_numeric_channel_does_not_hide_auto(self):
+        self.router.results["getBasic5RadioParams"] = {"status": "OK", "results": {
+            "channel": "149", "currentChannel": "Auto - 149", "autoChannelStatus": True}}
+        result = self.cli("wcgi", "radio-status")
+        self.assertIn("WARNING", result.stderr)
