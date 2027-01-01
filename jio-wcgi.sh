@@ -26,6 +26,7 @@ JIO_FORCE="${JIO_FORCE:-0}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="${JIO_OUT:-$ROOT/out/$STAMP}"
+umask 077
 mkdir -p "$OUT"
 
 # logs go to stderr + run.log — never stdout (stdout is for JSON)
@@ -102,81 +103,47 @@ rpc() {
   params="$(json_params "${2-}")"
   ensure_url
 
-  local req_file res_file http_file
-  req_file="$OUT/req-${method}-$$.json"
-  res_file="$OUT/res-${method}-$$.json"
-  http_file="$OUT/res-${method}-$$.http"
-
   JIO_URL="$URL" JIO_TOKEN="$JIO_TOKEN" JIO_INSECURE="$JIO_INSECURE" \
-  python3 - "$method" "$params" "$req_file" "$res_file" "$http_file" <<'PY'
+  JIO_USER="$JIO_USER" JIO_PASS="$JIO_PASS" JIO_PARAMS="$params" \
+  python3 - "$method" <<'PY'
 import json, os, subprocess, sys
 
-method, params_s, req_file, res_file, http_file = sys.argv[1:6]
-try:
-    params = json.loads(params_s)
-except Exception as e:
-    print(f"BAD PARAMS JSON: {e}: {params_s!r}", file=sys.stderr)
-    sys.exit(2)
+method = sys.argv[1]
+token = os.environ.pop("JIO_TOKEN")
+password = os.environ.pop("JIO_PASS")
+params = json.loads(os.environ.pop("JIO_PARAMS"))
+if method == "login":
+    params = {"username": os.environ["JIO_USER"], "password": password}
+elif method == "postLogin" or (method == "setLanIpv4Configuration" and params.get("authHeader")):
+    params["authHeader"] = "Bearer " + token
 
-body = {
-    "jsonrpc": "2.0",
-    "method": method,
-    "params": params,
-    "id": "1",
-}
-open(req_file, "w").write(json.dumps(body))
-
-url = os.environ["JIO_URL"]
-token = os.environ.get("JIO_TOKEN") or ""
-insecure = os.environ.get("JIO_INSECURE", "1") == "1"
-
-cmd = ["curl", "-g", "-sS", "--connect-timeout", "5", "--max-time", "60",
-       "-o", res_file, "-w", "%{http_code}",
-       "-X", "POST", url,
-       "-H", "Content-Type: application/json",
-       "-H", "Accept: application/json, text/plain, */*",
-       "-H", "Cache-Control: no-cache",
-       "--data-binary", f"@{req_file}"]
-if insecure:
-    cmd.insert(1, "-k")
+body = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": "1"})
+config = "data-binary = " + json.dumps(body) + "\n"
 if token:
-    cmd.extend(["-H", f"Authorization: Bearer {token}"])
-
-p = subprocess.run(cmd, capture_output=True, text=True)
-open(http_file, "w").write(p.stdout.strip() or "000")
-if p.returncode != 0 and not p.stdout.strip():
-    err = (p.stderr or "").strip()
-    open(res_file, "w").write(json.dumps({
-        "status": "CURL_ERROR",
-        "message": err,
-        "returncode": p.returncode,
-    }))
-    print(open(res_file).read())
-    sys.exit(0)
-
-raw = open(res_file, "rb").read()
-http = (p.stdout or "").strip() or "000"
+    config += "header = " + json.dumps("Authorization: Bearer " + token) + "\n"
+cmd = ["curl", "-q", "-g", "-sS", "--connect-timeout", "5", "--max-time", "60",
+       "-w", "\\n%{http_code}", "-H", "Content-Type: application/json",
+       "-H", "Accept: application/json, text/plain, */*", "-H", "Cache-Control: no-cache",
+       "--config", "-", os.environ["JIO_URL"]]
+if os.environ["JIO_INSECURE"] == "1":
+    cmd.insert(2, "-k")
+p = subprocess.run(cmd, input=config, capture_output=True, text=True, errors="replace")
+raw, _, http = p.stdout.rpartition("\n")
 try:
-    text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
-        data = {"status": "EMPTY", "message": f"HTTP {http} empty body"}
-    else:
-        data = json.loads(text)
-except Exception as e:
-    data = {
-        "status": "NON_JSON",
-        "message": f"HTTP {http}: {e}",
-        "raw": raw[:500].decode("utf-8", errors="replace"),
-    }
-    open(res_file, "w").write(json.dumps(data, indent=2))
-
-# unwrap jsonrpc result if present
-if isinstance(data, dict) and "result" in data and isinstance(data["result"], dict):
+    data = json.loads(raw)
+except ValueError:
+    data = {"status": "NON_JSON" if raw else "EMPTY", "message": f"HTTP {http or '000'}"}
+if p.returncode:
+    data = {"status": "CURL_ERROR", "returncode": p.returncode}
+if isinstance(data, dict) and isinstance(data.get("result"), dict):
     data = data["result"]
-
-open(res_file, "w").write(json.dumps(data, indent=2, ensure_ascii=False))
-# also stable named copy
-print(json.dumps(data, ensure_ascii=False))
+if method == "login":
+    session = (data.get("results") or {}).get("token") if http == "200" else None
+    if not session:
+        sys.exit("Login failed. Check JIO_PASS and the router lockout timer.")
+    print(session)
+elif method != "postLogin":
+    print(json.dumps(data, ensure_ascii=False))
 PY
 }
 
@@ -193,47 +160,17 @@ rpc_save() {
   printf '%s\n' "$data"
 }
 
-status_of() {
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$1" 2>/dev/null || true
-}
-
-token_of() {
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(((d.get("results") or {}).get("token") or ""))' "$1" 2>/dev/null || true
-}
-
 login() {
+  ensure_url
   if [[ -n "$JIO_TOKEN" ]]; then
-    log "Using existing JIO_TOKEN (len=${#JIO_TOKEN})"
-    printf '%s' "$JIO_TOKEN" > "$OUT/token.txt"
-    ensure_url
-    return 0
+    log "Using existing JIO_TOKEN"
+    return
   fi
   [[ -n "$JIO_PASS" ]] || die "Set JIO_PASS"
-
-  ensure_url
-  log "URL=$URL"
-  log "preLogin..."
-  rpc_save preLogin '{}' "$OUT/preLogin.json" >/dev/null || true
-
-  log "login as ${JIO_USER}@${URL}..."
-  local login_params
-  login_params="$(python3 -c 'import json,sys; print(json.dumps({"username":sys.argv[1],"password":sys.argv[2]}))' "$JIO_USER" "$JIO_PASS")"
-  rpc_save login "$login_params" "$OUT/login.json" >/dev/null
-
-  JIO_TOKEN="$(token_of "$OUT/login.json")"
-  if [[ -z "$JIO_TOKEN" ]]; then
-    log "Login failed. login.json:"
-    cat "$OUT/login.json" >&2 || true
-    log "Request was:"
-    ls -t "$OUT"/req-login-*.json 2>/dev/null | head -1 | xargs cat >&2 || true
-    die "no token — see $OUT/login.json and doctor"
-  fi
-  printf '%s' "$JIO_TOKEN" > "$OUT/token.txt"
-  log "Login OK (token len=${#JIO_TOKEN})"
-
-  local pl
-  pl="$(python3 -c 'import json,sys; print(json.dumps({"authHeader":"Bearer "+sys.argv[1]}))' "$JIO_TOKEN")"
-  rpc_save postLogin "$pl" "$OUT/postLogin.json" >/dev/null || true
+  rpc preLogin '{}' >/dev/null
+  JIO_TOKEN="$(rpc login '{}')" || die "AP login failed"
+  rpc postLogin '{}' >/dev/null
+  log "Login OK"
 }
 
 summarize_file() {
@@ -660,7 +597,7 @@ print(json.dumps(out))
 PY
 )"
 
-  log "setLanIpv4Configuration $lan_params"
+  log "setLanIpv4Configuration"
   rpc_save setLanIpv4Configuration "$lan_params" "$OUT/apply-setLanIpv4Configuration.json" >/dev/null
   cat "$OUT/apply-setLanIpv4Configuration.json" >&2
 
@@ -729,7 +666,7 @@ PY
 
   local lan_params
   lan_params="$(
-    JIO_TOKEN="$JIO_TOKEN" python3 - "$OUT/getLanIpv4Configuration.json" "$new_ip" <<'PY'
+    python3 - "$OUT/getLanIpv4Configuration.json" "$new_ip" <<'PY'
 import json,sys,os
 lr=(json.load(open(sys.argv[1])).get("results") or {})
 out=dict(lr)
@@ -737,9 +674,7 @@ out["ipv4Address"]=sys.argv[2]
 out["subnetMask"]=os.environ.get("JIO_LAN_MASK") or lr.get("subnetMask")
 out["dhcpMode"]="1"
 # UI adds Bearer when IP changes
-tok=os.environ.get("JIO_TOKEN") or ""
-if tok:
-  out["authHeader"]="Bearer "+tok
+out["authHeader"]=True
 for k,v in list(out.items()):
   if v is None:
     del out[k]
@@ -747,7 +682,7 @@ print(json.dumps(out))
 PY
   )"
 
-  log "setLanIpv4Configuration $lan_params"
+  log "setLanIpv4Configuration"
   # may succeed then drop the TCP session as interface renumbers
   rpc_save setLanIpv4Configuration "$lan_params" "$OUT/apply-setLanIp.json" >/dev/null || true
   cat "$OUT/apply-setLanIp.json" >&2 || true
@@ -1012,6 +947,7 @@ PY
 
 call_named() {
   local method="$1"
+  case "$method" in login|postLogin) die "Use JIO_PASS or JIO_TOKEN for authentication" ;; esac
   local params
   params="$(json_params "${2-}")"
   login

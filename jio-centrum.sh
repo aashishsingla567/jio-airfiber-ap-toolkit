@@ -103,6 +103,8 @@ run_py() {
   python3 - <<'PY'
 import os, platform, re, socket, subprocess, sys, tempfile, time
 
+from urllib.parse import urlencode
+
 E = os.environ
 ACTION = E["CENTRUM_ACTION"]
 HOST = E["CENTRUM_HOST"]
@@ -178,7 +180,7 @@ class CentrumClient:
     def get(self, page):
         return subprocess.check_output(
             [
-                "curl", "-k", "-sS", "--connect-timeout", "5", "--max-time", "12",
+                "curl", "-q", "-k", "-sS", "--connect-timeout", "5", "--max-time", "12",
                 "-b", self.cookie, "-c", self.cookie,
                 "-H", f"Referer: {BASE}/platform.cgi",
                 f"{BASE}/platform.cgi?page={page}",
@@ -189,15 +191,14 @@ class CentrumClient:
 
     def post(self, data):
         cmd = [
-            "curl", "-k", "-sS", "-L", "--connect-timeout", "5", "--max-time", "15",
+            "curl", "-q", "-k", "-sS", "-L", "--connect-timeout", "5", "--max-time", "15",
             "-b", self.cookie, "-c", self.cookie,
             "-H", f"Referer: {BASE}/platform.cgi",
             "-H", f"Origin: {BASE}",
             "-X", "POST", f"{BASE}/platform.cgi",
         ]
-        for k, v in data:
-            cmd += ["--data-urlencode", f"{k}={v}"]
-        return subprocess.check_output(cmd, text=True, errors="replace")
+        cmd += ["--data-binary", "@-"]
+        return subprocess.check_output(cmd, input=urlencode(data), text=True, errors="replace")
 
     @staticmethod
     def token(html):
@@ -222,7 +223,7 @@ class CentrumClient:
         if not PASS:
             die("Set CENTRUM_PASS before calling router commands")
         subprocess.run(
-            ["curl", "-k", "-sS", "--connect-timeout", "5", "-c", self.cookie, f"{BASE}/"],
+            ["curl", "-q", "-k", "-sS", "--connect-timeout", "5", "-c", self.cookie, f"{BASE}/"],
             capture_output=True,
         )
         body = self.post([
