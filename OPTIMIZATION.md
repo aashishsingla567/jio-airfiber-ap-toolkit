@@ -25,7 +25,7 @@ On macOS, `networksetup -setv6linklocal Wi-Fi` affects the entire Wi-Fi service 
 
 Compare both active channels and widths. At 80 MHz, channels 149 and 157 share the 149 to 161 block. Channels 36 to 48 form a separate block. At 20 MHz on 2.4 GHz, start with channels 1, 6, or 11.
 
-Check interference where clients actually connect. A distant radio on the same block can cause less contention than a strong neighbor on the other block. Compare gateway loss and latency in the same room before and after one change. Recheck after the radios settle and after the next restart. An Auto warning means the channel can change.
+Check interference where clients actually connect. A distant radio on the same block can cause less contention than a strong neighbor on the other block. Compare gateway loss and latency in the same room before and after one change. Recheck after the radios settle and after the next restart. An Auto warning means the channel can change. On `JCOW404`, `tf1_hidden_plumeRadio=1` can hop 5 GHz between UNII-3 (`157/80`) and UNII-1 (`44/80`).
 
 ## Investigate playback stalls
 
@@ -47,3 +47,9 @@ These samples combined changes to IPv6, transport, and Wi-Fi. Cache state and te
 | 1,271-view 1080p (`hRA_IEzfypU`) | **0.73 Mbps** (buffering) | **51.4 Mbps** |
 | 3,710-view 1080p (`1jJyx7yb6B4`) | **Timeout (IPv6) / 3.9 Mbps (IPv4)** | **91.1 Mbps** |
 | Local AP jitter / 5 GHz TX errors | 6.5 ms stddev / 3,966 TX errors (15h) | **0.71 ms stddev / 0 new TX errors (2h)** |
+
+## Stock hardware limits
+
+- Rebooting `JCOW404` resets IPv4 `DNSServers` back to `1` (`DNS Proxy`) and lease time to `1h`, and `lanIPv6Config.html` saved values do not guarantee live DHCPv6 delivery.
+- Neither stock router exposes SSH, Telnet, or SQM/CAKE. `JCOW404` exposes `bridgeMode.html` (`LAN 1-4`) and DMZ for a downstream OpenWrt router if you add hardware later. Standard JioFiber IPv4 WAN uses CGNAT (`10.x.x.x`).
+- Sharing one SSID across both boxes without 802.11k/v/r can keep clients attached to the weaker router.

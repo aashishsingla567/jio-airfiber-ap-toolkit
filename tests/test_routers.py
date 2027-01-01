@@ -244,3 +244,30 @@ esac""",
         self.assertIn("Saved IPv6 DNS", result.stdout)
         self.assertIn("2606:4700:4700::1111", result.stdout)
         self.assertIn("Enabled Outbound QUIC_UDP443", result.stdout)
+
+    def test_ipv6_dhcp_readback_and_missing_token(self):
+        page = "lanIPv6Config.html"
+        fields = {
+            "StaticIp": "2405:201:5801:cc5e::c0a8:0101",
+            "PrefixLength": "64",
+            "DomainName": "home.arpa",
+            "PrimaryDns": "2606:4700:4700::1111",
+            "SecondaryDns": "2606:4700:4700::1001",
+        }
+        base_html = "".join(f'<input name="{k}" value="{v}">' for k, v in fields.items())
+        self.router.pages[page] = base_html + '<select name="DNSServers"><option SELECTED value="1"></option></select>'
+        res_no_tok = self.cli("centrum", "set-lan-ipv6")
+        self.assertNotEqual(res_no_tok.returncode, 0)
+        self.assertFalse(any("Save" in f.values() for f in self.router.forms))
+
+        self.router.pages[page] = base_html + '<input name="token" value="v6"><select name="DNSServers"><option SELECTED value="1"></option></select>'
+        self.router.submit = lambda form: '<div class="msgSuccess"><p>Operation succeeded</p></div>'
+        res_stale = self.cli("centrum", "set-lan-ipv6")
+        self.assertNotEqual(res_stale.returncode, 0)
+        self.assertIn("DNSServers", res_stale.stderr)
+
+        self.router.pages[page] = base_html + '<input name="token" value="v6"><select name="DNSServers"><option SELECTED value="3"></option></select>'
+        res_ok = self.cli("centrum", "set-lan-ipv6")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        saves = [f for f in self.router.forms if "Save" in f.values()]
+        self.assertEqual(saves[-1].get("token"), "v6")
